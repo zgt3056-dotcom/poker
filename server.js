@@ -134,18 +134,18 @@ function createRoom() {
     boardWinners: [],
     revealedBoardsCount: 0,
     newlyDealtIds: [],
-    stage: 'lobby', // lobby, preflop, flop, turn, river, choose_runs, running_out, showdown
+    stage: 'lobby',
     currentTurn: -1,
     currentBet: 0,
     allInActive: false,
     pot: 0,
-    votes: new Map(), // playerId -> 1|2|3
+    votes: new Map(),
     winningCardIds: [],
     winnerIds: [],
     statusMsg: '等待玩家加入...',
     logs: [],
     handNumber: 0,
-    settledModalOpen: false,
+    hasHalvedBill: false,
     runoutTimer: null,
     lastEvent: null
   };
@@ -160,6 +160,7 @@ function addLog(room, text, emph = false) {
 
 function nextEligibleIdx(room, fromIdx, pred) {
   const n = room.players.length;
+  if (n === 0) return -1;
   for (let step = 1; step <= n; step++) {
     const idx = (fromIdx + step) % n;
     if (pred(room.players[idx])) return idx;
@@ -182,6 +183,7 @@ function startNewHand(room) {
   }
 
   room.handNumber++;
+  room.hasHalvedBill = false;
   room.deck = createDeck();
   room.community = [];
   room.boards = [];
@@ -195,7 +197,6 @@ function startNewHand(room) {
   room.allInActive = false;
   room.pot = 0;
   room.votes = new Map();
-  room.settledModalOpen = false;
 
   if (room.handNumber > 1) {
     room.dealerIdx = nextEligibleIdx(room, room.dealerIdx, p => !p.sittingOut);
@@ -233,6 +234,7 @@ function startNewHand(room) {
 }
 
 function settleHandLedger(room, winTotals) {
+  room.hasHalvedBill = false;
   for (const p of room.players) {
     if (p.sittingOut) continue;
     const won = winTotals.get(p.id) || 0;
@@ -319,6 +321,12 @@ function applyAction(room, playerId, action, betVal = 0) {
 
 function advanceAfterAction(room) {
   const inHand = room.players.filter(p => !p.folded);
+  if (inHand.length === 0) {
+    room.stage = 'lobby';
+    room.currentTurn = -1;
+    broadcastRoom(room);
+    return;
+  }
   if (inHand.length === 1) {
     const winner = inHand[0];
     settleHandLedger(room, new Map([[winner.id, room.pot]]));
@@ -402,14 +410,10 @@ function advanceStage(room) {
   broadcastRoom(room);
 }
 
-function castVote(room, playerId, runs) {
+function finalizeVotesIfReady(room) {
   if (room.stage !== 'choose_runs') return;
-  const r = Number(runs);
-  if (![1, 2, 3].includes(r)) return;
   const voters = room.players.filter(p => !p.folded);
-  if (!voters.some(p => p.id === playerId)) return;
-
-  room.votes.set(playerId, r);
+  if (voters.length === 0) return;
   const votedCount = voters.filter(p => room.votes.has(p.id)).length;
 
   if (votedCount < voters.length) {
@@ -418,7 +422,6 @@ function castVote(room, playerId, runs) {
     return;
   }
 
-  // Tally votes
   const tally = { 1: 0, 2: 0, 3: 0 };
   const voteDetails = [];
   for (const p of voters) {
@@ -446,6 +449,17 @@ function castVote(room, playerId, runs) {
 
   addLog(room, `最终跑码 ${finalRuns} 轮（${reason}）`, true);
   executeRunouts(room, finalRuns);
+}
+
+function castVote(room, playerId, runs) {
+  if (room.stage !== 'choose_runs') return;
+  const r = Number(runs);
+  if (![1, 2, 3].includes(r)) return;
+  const voters = room.players.filter(p => !p.folded);
+  if (!voters.some(p => p.id === playerId)) return;
+
+  room.votes.set(playerId, r);
+  finalizeVotesIfReady(room);
 }
 
 function evaluateSingleBoard(room, board, boardPot, inHand) {
@@ -579,6 +593,48 @@ function resolveShowdown(room) {
   broadcastRoom(room);
 }
 
+function kickPlayer(room, targetId) {
+  const idx = room.players.findIndex(p => p.id === targetId);
+  if (idx === -1 || targetId === room.hostId) return;
+
+  const target = room.players[idx];
+  const wasTurn = idx === room.currentTurn;
+
+  if (target.ws && target.ws.readyState === 1) {
+    target.ws.send(JSON.stringify({ type: 'kicked', message: '你已被房主移出房间' }));
+    target.ws.close();
+  }
+
+  room.players.splice(idx, 1);
+  room.votes.delete(targetId);
+
+  if (room.players.length === 0) return;
+
+  if (idx < room.dealerIdx) room.dealerIdx--;
+  if (room.dealerIdx >= room.players.length) room.dealerIdx = 0;
+
+  if (idx < room.currentTurn) {
+    room.currentTurn--;
+  } else if (wasTurn) {
+    room.currentTurn = (idx - 1 + room.players.length) % room.players.length;
+  }
+
+  addLog(room, `${target.name} 已被房主移出房间`, true);
+
+  if (['preflop', 'flop', 'turn', 'river'].includes(room.stage)) {
+    const inHand = room.players.filter(p => !p.folded);
+    if (inHand.length <= 1 || wasTurn) {
+      advanceAfterAction(room);
+      return;
+    }
+  } else if (room.stage === 'choose_runs') {
+    finalizeVotesIfReady(room);
+    return;
+  }
+
+  broadcastRoom(room);
+}
+
 // ================== State Serialization ==================
 function buildClientState(room, viewerId) {
   const showAll = (room.stage === 'showdown' || room.stage === 'running_out') &&
@@ -615,7 +671,7 @@ function buildClientState(room, viewerId) {
     myBestHand,
     myVoted: room.votes.has(viewerId),
     voteProgress: `${voters.filter(p => room.votes.has(p.id)).length}/${voters.length}`,
-    settledModalOpen: room.settledModalOpen,
+    hasHalvedBill: room.hasHalvedBill,
     logs: room.logs.slice(0, 50),
     lastEvent: room.lastEvent,
     players: room.players.map(p => ({
@@ -675,6 +731,7 @@ wss.on('connection', ws => {
         token: crypto.randomUUID(),
         name,
         chips: 0,
+        chipsBackup: 0,
         cards: [],
         bet: 0,
         totalContributed: 0,
@@ -715,8 +772,8 @@ wss.on('connection', ws => {
         }
       }
 
-      if (room.players.length >= 6) {
-        ws.send(JSON.stringify({ type: 'error', message: '房间已满（最多 6 人）' }));
+      if (room.players.length >= 8) {
+        ws.send(JSON.stringify({ type: 'error', message: '房间已满（最多 8 人）' }));
         return;
       }
 
@@ -727,6 +784,7 @@ wss.on('connection', ws => {
         token: crypto.randomUUID(),
         name,
         chips: 0,
+        chipsBackup: 0,
         cards: [],
         bet: 0,
         totalContributed: 0,
@@ -765,19 +823,42 @@ wss.on('connection', ws => {
       castVote(boundRoom, boundPlayer.id, msg.runs);
     }
 
+    else if (msg.type === 'kick_player') {
+      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
+      kickPlayer(boundRoom, msg.targetId);
+    }
+
     else if (msg.type === 'settle_half') {
       if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
+      if (boundRoom.hasHalvedBill) return;
       for (const p of boundRoom.players) {
+        p.chipsBackup = p.chips;
         p.chips = Number((p.chips / 2).toFixed(2));
       }
+      boundRoom.hasHalvedBill = true;
       addLog(boundRoom, '房主执行了「账单除以 2」', true);
+      broadcastRoom(boundRoom);
+    }
+
+    else if (msg.type === 'restore_bill') {
+      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
+      if (!boundRoom.hasHalvedBill) return;
+      for (const p of boundRoom.players) {
+        if (typeof p.chipsBackup === 'number') p.chips = p.chipsBackup;
+      }
+      boundRoom.hasHalvedBill = false;
+      addLog(boundRoom, '房主恢复了原账单', true);
       broadcastRoom(boundRoom);
     }
 
     else if (msg.type === 'reset_all_zero') {
       if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
       clearTimeout(boundRoom.runoutTimer);
-      for (const p of boundRoom.players) p.chips = 0;
+      for (const p of boundRoom.players) {
+        p.chips = 0;
+        p.chipsBackup = 0;
+      }
+      boundRoom.hasHalvedBill = false;
       boundRoom.handNumber = 0;
       boundRoom.logs = [];
       addLog(boundRoom, '房主已清零重新开局', true);
@@ -787,6 +868,7 @@ wss.on('connection', ws => {
 
   ws.on('close', () => {
     if (!boundRoom || !boundPlayer) return;
+    if (!boundRoom.players.some(p => p.id === boundPlayer.id)) return;
     boundPlayer.connected = false;
     boundPlayer.ws = null;
     addLog(boundRoom, `${boundPlayer.name} 断开连接`);

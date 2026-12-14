@@ -199,11 +199,37 @@
     }
 
     .seat[data-pos="bottom"] { bottom: -14px; left: 50%; transform: translateX(-50%); width: 196px; }
-    .seat[data-pos="bottom-left"] { bottom: 38px; left: 0; }
-    .seat[data-pos="top-left"] { top: 24px; left: 0; }
+    .seat[data-pos="bottom-left"] { bottom: 26px; left: 10px; }
+    .seat[data-pos="mid-left"] { top: 50%; left: -6px; transform: translateY(-50%); }
+    .seat[data-pos="top-left"] { top: 18px; left: 10px; }
     .seat[data-pos="top"] { top: -14px; left: 50%; transform: translateX(-50%); }
-    .seat[data-pos="top-right"] { top: 24px; right: 0; }
-    .seat[data-pos="bottom-right"] { bottom: 38px; right: 0; }
+    .seat[data-pos="top-right"] { top: 18px; right: 10px; }
+    .seat[data-pos="mid-right"] { top: 50%; right: -6px; transform: translateY(-50%); }
+    .seat[data-pos="bottom-right"] { bottom: 26px; right: 10px; }
+
+    .kick-menu {
+      position: fixed;
+      background: #1e293b;
+      border: 1px solid #ef4444;
+      border-radius: 10px;
+      padding: 4px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.7);
+      z-index: 80;
+      display: none;
+    }
+    .kick-menu.open { display: block; }
+    .kick-btn {
+      background: #dc2626;
+      color: #fff;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .kick-btn:hover { background: #b91c1c; }
 
     .status-banner {
       background: rgba(15, 23, 42, 0.92); border: 1px solid var(--panel-border); border-radius: 10px;
@@ -277,7 +303,9 @@
       .seat[data-pos="bottom-left"] { bottom: 68px; left: -2px; }
       .seat[data-pos="top-left"] { top: 44px; left: -2px; }
       .seat[data-pos="top"] { top: -8px; }
+      .seat[data-pos="mid-left"] { top: 50%; left: -4px; transform: translateY(-50%); }
       .seat[data-pos="top-right"] { top: 44px; right: -2px; }
+      .seat[data-pos="mid-right"] { top: 50%; right: -4px; transform: translateY(-50%); }
       .seat[data-pos="bottom-right"] { bottom: 68px; right: -2px; }
       .card { width: 42px; height: 60px; }
       .card.sm { width: 32px; height: 46px; }
@@ -366,6 +394,10 @@
     </main>
   </div>
 
+  <div class="kick-menu" id="kickMenu">
+    <button class="kick-btn" id="btnKickConfirm">踢出房间</button>
+  </div>
+
   <div class="modal-backdrop" id="modalBackdrop">
     <div class="modal">
       <div class="modal-head">
@@ -393,7 +425,9 @@
         3: ['bottom', 'top-left', 'top-right'],
         4: ['bottom', 'top-left', 'top', 'top-right'],
         5: ['bottom', 'bottom-left', 'top-left', 'top-right', 'bottom-right'],
-        6: ['bottom', 'bottom-left', 'top-left', 'top', 'top-right', 'bottom-right']
+        6: ['bottom', 'bottom-left', 'top-left', 'top', 'top-right', 'bottom-right'],
+        7: ['bottom', 'bottom-left', 'mid-left', 'top-left', 'top-right', 'mid-right', 'bottom-right'],
+        8: ['bottom', 'bottom-left', 'mid-left', 'top-left', 'top', 'top-right', 'mid-right', 'bottom-right']
       };
 
       let ws = null;
@@ -457,8 +491,11 @@
         modalBackdrop: document.getElementById('modalBackdrop'),
         modalTitle: document.getElementById('modalTitle'),
         modalBody: document.getElementById('modalBody'),
-        btnCloseModal: document.getElementById('btnCloseModal')
+        btnCloseModal: document.getElementById('btnCloseModal'),
+        kickMenu: document.getElementById('kickMenu'),
+        btnKickConfirm: document.getElementById('btnKickConfirm')
       };
+      let kickTargetId = null;
 
       const params = new URLSearchParams(window.location.search);
       const urlRoom = params.get('room');
@@ -487,6 +524,11 @@
           if (msg.type === 'error') {
             el.lobbyErr.textContent = msg.message;
             if (roomState) el.statusBanner.textContent = msg.message;
+          } else if (msg.type === 'kicked') {
+            roomState = null;
+            el.gameView.classList.remove('active');
+            el.lobbyWrap.style.display = 'flex';
+            el.lobbyErr.textContent = msg.message || '你已被房主移出房间';
           } else if (msg.type === 'joined') {
             try { sessionStorage.setItem(`tianshen_token_${msg.roomCode}`, msg.token); } catch {}
             history.replaceState(null, '', `${location.pathname}?room=${msg.roomCode}`);
@@ -605,7 +647,7 @@
         el.tableWrap.querySelectorAll('.seat').forEach(n => n.remove());
         const myIdx = s.players.findIndex(p => p.id === s.myId);
         const count = s.players.length;
-        const layout = SEAT_LAYOUTS[Math.min(6, Math.max(1, count))];
+        const layout = SEAT_LAYOUTS[Math.min(8, Math.max(1, count))];
         const winnerSet = new Set(s.winnerIds || []);
 
         s.players.forEach((p, origIdx) => {
@@ -662,6 +704,28 @@
               </div>
             </div>
           `;
+          if (s.hostId === s.myId && p.id !== s.myId) {
+            seat.title = '右击或长按可踢出该玩家';
+            seat.style.cursor = 'context-menu';
+            const openKick = (x, y) => {
+              kickTargetId = p.id;
+              el.btnKickConfirm.textContent = `踢出「${p.name}」`;
+              el.kickMenu.style.left = `${Math.min(window.innerWidth - 150, Math.max(8, x))}px`;
+              el.kickMenu.style.top = `${Math.min(window.innerHeight - 60, Math.max(8, y))}px`;
+              el.kickMenu.classList.add('open');
+            };
+            seat.addEventListener('contextmenu', e => {
+              e.preventDefault();
+              openKick(e.clientX, e.clientY);
+            });
+            let pressTimer = null;
+            seat.addEventListener('touchstart', e => {
+              const t = e.touches[0];
+              pressTimer = setTimeout(() => openKick(t.clientX, t.clientY), 500);
+            }, { passive: true });
+            seat.addEventListener('touchend', () => clearTimeout(pressTimer));
+            seat.addEventListener('touchmove', () => clearTimeout(pressTimer));
+          }
           el.tableWrap.appendChild(seat);
         });
 
@@ -852,20 +916,26 @@
           </div>`;
         }).join('');
 
+        const billActionBtn = s.hasHalvedBill
+          ? `<button id="btnModalRestore" style="flex:1;padding:10px;border-radius:10px;border:1px solid #38bdf8;background:rgba(56,189,248,0.16);color:#7dd3fc;font-weight:700;cursor:pointer;">恢复原账单</button>`
+          : `<button id="btnModalHalf" style="flex:1;padding:10px;border-radius:10px;border:1px solid #eab308;background:rgba(234,179,8,0.16);color:#fde047;font-weight:700;cursor:pointer;">账单除以 2</button>`;
+
         const hostBtns = isHost ? `
           <div style="display:flex;gap:10px;">
-            <button id="btnModalHalf" style="flex:1;padding:10px;border-radius:10px;border:1px solid #eab308;background:rgba(234,179,8,0.16);color:#fde047;font-weight:700;cursor:pointer;">账单除以 2</button>
+            ${billActionBtn}
             <button id="btnModalRestart" style="flex:1;padding:10px;border-radius:10px;border:none;background:#059669;color:#fff;font-weight:700;cursor:pointer;">清零重新开局</button>
-          </div>` : `<p style="font-size:12px;color:#94a3b8;text-align:center;">仅房主可执行「账单除以 2」或「清零重新开局」。</p>`;
+          </div>` : `<p style="font-size:12px;color:#94a3b8;text-align:center;">仅房主可执行「账单除以 2 / 恢复」或「清零重新开局」。</p>`;
 
         openModal('最终账单结算', `
-          <p style="margin-bottom:10px;color:#94a3b8;">共完成 ${s.handNumber} 局：</p>
+          <p style="margin-bottom:10px;color:#94a3b8;">共完成 ${s.handNumber} 局${s.hasHalvedBill ? '（当前已除以 2）' : ''}：</p>
           <div style="background:rgba(15,23,42,0.7);border-radius:10px;overflow:hidden;margin-bottom:14px;">${rows}</div>
           ${hostBtns}
         `);
 
         const halfBtn = document.getElementById('btnModalHalf');
         if (halfBtn) halfBtn.addEventListener('click', () => ws.send(JSON.stringify({ type: 'settle_half' })));
+        const restoreBtn = document.getElementById('btnModalRestore');
+        if (restoreBtn) restoreBtn.addEventListener('click', () => ws.send(JSON.stringify({ type: 'restore_bill' })));
         const restartBtn = document.getElementById('btnModalRestart');
         if (restartBtn) restartBtn.addEventListener('click', () => {
           settleOpen = false;
@@ -877,6 +947,16 @@
       el.btnSettle.addEventListener('click', () => {
         settleOpen = true;
         renderSettleModal();
+      });
+      el.btnKickConfirm.addEventListener('click', () => {
+        if (kickTargetId && ws) {
+          ws.send(JSON.stringify({ type: 'kick_player', targetId: kickTargetId }));
+        }
+        el.kickMenu.classList.remove('open');
+        kickTargetId = null;
+      });
+      document.addEventListener('click', e => {
+        if (!el.kickMenu.contains(e.target)) el.kickMenu.classList.remove('open');
       });
     })();
   </script>
