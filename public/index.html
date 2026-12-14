@@ -325,6 +325,12 @@
         <label>你的昵称</label>
         <input class="input" id="inputName" placeholder="例如：阿杰" maxlength="14" />
       </div>
+      <div id="createFields" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="form-group">
+          <label>管理员密码</label>
+          <input class="input" id="inputAdminPwd" type="password" placeholder="请输入管理员密码" />
+        </div>
+      </div>
       <div id="joinFields" style="display:none; flex-direction:column; gap:10px;">
         <div class="form-group">
           <label>房间号 (6位)</label>
@@ -464,6 +470,8 @@
         tabCreate: document.getElementById('tabCreate'),
         tabJoin: document.getElementById('tabJoin'),
         inputName: document.getElementById('inputName'),
+        createFields: document.getElementById('createFields'),
+        inputAdminPwd: document.getElementById('inputAdminPwd'),
         joinFields: document.getElementById('joinFields'),
         inputRoomCode: document.getElementById('inputRoomCode'),
         lobbyErr: document.getElementById('lobbyErr'),
@@ -508,6 +516,7 @@
         mode = next;
         el.tabCreate.classList.toggle('active', mode === 'create');
         el.tabJoin.classList.toggle('active', mode === 'join');
+        el.createFields.style.display = mode === 'create' ? 'flex' : 'none';
         el.joinFields.style.display = mode === 'join' ? 'flex' : 'none';
         el.btnEnterRoom.textContent = mode === 'create' ? '创建并进入房间' : '加入房间';
         el.lobbyErr.textContent = '';
@@ -549,7 +558,9 @@
         const name = el.inputName.value.trim();
         if (!name) { el.lobbyErr.textContent = '请输入你的昵称'; return; }
         if (mode === 'create') {
-          connectAndSend({ type: 'create_room', name });
+          const adminPassword = el.inputAdminPwd.value.trim();
+          if (!adminPassword) { el.lobbyErr.textContent = '请输入管理员密码'; return; }
+          connectAndSend({ type: 'create_room', name, adminPassword });
         } else {
           const roomCode = el.inputRoomCode.value.trim().toUpperCase();
           if (!roomCode) { el.lobbyErr.textContent = '请输入 6 位房间号'; return; }

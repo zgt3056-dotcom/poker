@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '262626';
 
 // ================== Card & Hand Evaluator ==================
 const SUITS = ['s', 'h', 'd', 'c'];
@@ -724,6 +725,10 @@ wss.on('connection', ws => {
     try { msg = JSON.parse(raw.toString()); } catch { return; }
 
     if (msg.type === 'create_room') {
+      if (String(msg.adminPassword || '') !== ADMIN_PASSWORD) {
+        ws.send(JSON.stringify({ type: 'error', message: '管理员密码错误，无法创建房间' }));
+        return;
+      }
       const name = String(msg.name || '房主').trim().slice(0, 14) || '房主';
       const room = createRoom();
       const player = {
