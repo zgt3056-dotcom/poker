@@ -1,7 +1,7 @@
 {
-  "name": "texas-holdem-online",
+  "name": "tianshen-poker-online",
   "version": "1.0.0",
-  "description": "Simple online multiplayer Texas Hold'em poker game with full rules",
+  "description": "天神の德州扑克 - 线上联机版",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
