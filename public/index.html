@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>天神の德州扑克 · 线上联机版</title>
+  <title>天神のPoker · 线上联机版</title>
   <style>
     :root {
       --bg: #0b1116;
@@ -133,7 +133,7 @@
       60% { transform: perspective(500px) rotateY(-10deg) scale(1.05); opacity: 1; }
       100% { transform: perspective(500px) rotateY(0deg) scale(1); opacity: 1; }
     }
-    .card.flip-in { animation: cardFlipIn 0.45s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .card.flip-in { animation: cardFlipIn 0.6s cubic-bezier(0.22, 1, 0.36, 1) both; }
     .card-rank { font-size: 14px; line-height: 1; }
     .card.sm .card-rank { font-size: 11px; }
     .card-suit { font-size: 20px; line-height: 1; align-self: center; }
@@ -316,7 +316,7 @@
   <!-- Lobby -->
   <div class="lobby-wrap" id="lobbyWrap">
     <div class="lobby-card">
-      <div class="lobby-title">♠ 天神の德州扑克 · 联机版</div>
+      <div class="lobby-title">♠ 天神のPoker · 联机版</div>
       <div class="tabs">
         <button class="tab-btn active" id="tabCreate">创建房间</button>
         <button class="tab-btn" id="tabJoin">加入房间</button>
@@ -324,6 +324,10 @@
       <div class="form-group">
         <label>你的昵称</label>
         <input class="input" id="inputName" placeholder="例如：阿杰" maxlength="14" />
+      </div>
+      <div class="form-group">
+        <label>4位数字识别码（掉线/刷新后凭此码回到原座位）</label>
+        <input class="input" id="inputPin" type="tel" inputmode="numeric" placeholder="例如：1234" maxlength="4" />
       </div>
       <div id="createFields" style="display:flex; flex-direction:column; gap:10px;">
         <div class="form-group">
@@ -346,14 +350,13 @@
   <div class="game-view" id="gameView">
     <header class="topbar">
       <div class="brand">
-        <span>♠ 天神の德州扑克</span>
+        <span>♠ 天神のPoker</span>
         <span class="brand-badge" id="roomBadge">房间 ------</span>
         <span class="brand-badge">底注 1 ｜ 限注 1~6</span>
       </div>
       <div class="top-actions">
         <button class="btn-sm active" id="btnCopyInvite">复制邀请链接</button>
         <button class="btn-sm" id="btnLog">牌局记录</button>
-        <button class="btn-sm" id="btnRules">本局规则</button>
         <button class="btn-sm active" id="btnSound">音效: 开</button>
         <button class="btn-sm" id="btnSettle" style="border-color:#eab308;color:#fde047;">结算结束</button>
       </div>
@@ -439,6 +442,10 @@
       let ws = null;
       let mode = 'create';
       let roomState = null;
+      let activeCreds = null; // { roomCode, name, pin }
+      let pingTimer = null;
+      let reconnectTimer = null;
+      let manualExit = false;
       let lastHandledEventId = null;
       let settleOpen = false;
       let soundEnabled = true;
@@ -470,6 +477,7 @@
         tabCreate: document.getElementById('tabCreate'),
         tabJoin: document.getElementById('tabJoin'),
         inputName: document.getElementById('inputName'),
+        inputPin: document.getElementById('inputPin'),
         createFields: document.getElementById('createFields'),
         inputAdminPwd: document.getElementById('inputAdminPwd'),
         joinFields: document.getElementById('joinFields'),
@@ -479,7 +487,6 @@
         roomBadge: document.getElementById('roomBadge'),
         btnCopyInvite: document.getElementById('btnCopyInvite'),
         btnLog: document.getElementById('btnLog'),
-        btnRules: document.getElementById('btnRules'),
         btnSound: document.getElementById('btnSound'),
         btnSettle: document.getElementById('btnSettle'),
         tableWrap: document.getElementById('tableWrap'),
@@ -524,22 +531,53 @@
       el.tabCreate.addEventListener('click', () => switchTab('create'));
       el.tabJoin.addEventListener('click', () => switchTab('join'));
 
+      function clearConnTimers() {
+        clearInterval(pingTimer);
+        clearTimeout(reconnectTimer);
+      }
+
+      function exitToLobby(errMsg) {
+        manualExit = true;
+        clearConnTimers();
+        activeCreds = null;
+        roomState = null;
+        settleOpen = false;
+        el.modalBackdrop.classList.remove('open');
+        el.gameView.classList.remove('active');
+        el.lobbyWrap.style.display = 'flex';
+        el.lobbyErr.textContent = errMsg || '';
+        try { sessionStorage.removeItem('tianshen_last_session'); } catch {}
+      }
+
       function connectAndSend(payload) {
+        clearConnTimers();
+        manualExit = false;
+        if (ws && ws.readyState < 2) {
+          try { ws.onclose = null; ws.close(); } catch {}
+        }
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         ws = new WebSocket(`${proto}//${location.host}`);
-        ws.onopen = () => ws.send(JSON.stringify(payload));
+        ws.onopen = () => {
+          ws.send(JSON.stringify(payload));
+          pingTimer = setInterval(() => {
+            if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' }));
+          }, 15000);
+        };
         ws.onmessage = ev => {
           const msg = JSON.parse(ev.data);
+          if (msg.type === 'pong') return;
           if (msg.type === 'error') {
             el.lobbyErr.textContent = msg.message;
             if (roomState) el.statusBanner.textContent = msg.message;
-          } else if (msg.type === 'kicked') {
-            roomState = null;
-            el.gameView.classList.remove('active');
-            el.lobbyWrap.style.display = 'flex';
-            el.lobbyErr.textContent = msg.message || '你已被房主移出房间';
+          } else if (msg.type === 'kicked' || msg.type === 'room_disbanded') {
+            exitToLobby(msg.message);
           } else if (msg.type === 'joined') {
-            try { sessionStorage.setItem(`tianshen_token_${msg.roomCode}`, msg.token); } catch {}
+            activeCreds = {
+              roomCode: msg.roomCode,
+              name: payload.name || (activeCreds && activeCreds.name) || '',
+              pin: msg.pin
+            };
+            try { sessionStorage.setItem('tianshen_last_session', JSON.stringify(activeCreds)); } catch {}
             history.replaceState(null, '', `${location.pathname}?room=${msg.roomCode}`);
             el.lobbyWrap.style.display = 'none';
             el.gameView.classList.add('active');
@@ -550,23 +588,61 @@
           }
         };
         ws.onclose = () => {
-          if (roomState) el.statusBanner.textContent = '与服务器断开连接，请刷新页面重连。';
+          clearInterval(pingTimer);
+          if (!manualExit && activeCreds) {
+            if (roomState) el.statusBanner.textContent = '网络波动，正在自动重连...';
+            reconnectTimer = setTimeout(() => {
+              if (!manualExit && activeCreds) {
+                connectAndSend({
+                  type: 'join_room',
+                  roomCode: activeCreds.roomCode,
+                  name: activeCreds.name,
+                  pin: activeCreds.pin
+                });
+              }
+            }, 1500);
+          }
         };
       }
 
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && activeCreds && !manualExit) {
+          if (!ws || ws.readyState > 1) {
+            connectAndSend({
+              type: 'join_room',
+              roomCode: activeCreds.roomCode,
+              name: activeCreds.name,
+              pin: activeCreds.pin
+            });
+          } else if (ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }
+      });
+
+      // Auto-rejoin if user refreshed the page inside an active room
+      try {
+        const saved = JSON.parse(sessionStorage.getItem('tianshen_last_session') || 'null');
+        if (saved && saved.roomCode && saved.pin && (!urlRoom || urlRoom.toUpperCase() === saved.roomCode)) {
+          el.inputName.value = saved.name || '';
+          el.inputPin.value = saved.pin;
+          connectAndSend({ type: 'join_room', roomCode: saved.roomCode, name: saved.name, pin: saved.pin });
+        }
+      } catch {}
+
       el.btnEnterRoom.addEventListener('click', () => {
         const name = el.inputName.value.trim();
+        const pin = el.inputPin.value.trim();
         if (!name) { el.lobbyErr.textContent = '请输入你的昵称'; return; }
+        if (!/^\d{4}$/.test(pin)) { el.lobbyErr.textContent = '请输入 4 位数字识别码'; return; }
         if (mode === 'create') {
           const adminPassword = el.inputAdminPwd.value.trim();
           if (!adminPassword) { el.lobbyErr.textContent = '请输入管理员密码'; return; }
-          connectAndSend({ type: 'create_room', name, adminPassword });
+          connectAndSend({ type: 'create_room', name, pin, adminPassword });
         } else {
           const roomCode = el.inputRoomCode.value.trim().toUpperCase();
           if (!roomCode) { el.lobbyErr.textContent = '请输入 6 位房间号'; return; }
-          let token = null;
-          try { token = sessionStorage.getItem(`tianshen_token_${roomCode}`); } catch {}
-          connectAndSend({ type: 'join_room', roomCode, name, token });
+          connectAndSend({ type: 'join_room', roomCode, name, pin });
         }
       });
 
@@ -624,7 +700,7 @@
         const s = roomState;
         if (!s) return;
         el.roomBadge.textContent = `房间 ${s.roomCode}`;
-        el.stageLabel.textContent = STAGE_NAMES[s.stage] || '天神の德州扑克';
+        el.stageLabel.textContent = STAGE_NAMES[s.stage] || '天神のPoker';
         el.potChip.textContent = `底池: ${s.pot}`;
 
         const allBoards = s.boards && s.boards.length ? s.boards : [s.community];
@@ -900,18 +976,6 @@
           : '<p>暂无记录</p>');
       });
 
-      el.btnRules.addEventListener('click', () => {
-        settleOpen = false;
-        openModal('天神の德州扑克规则', `
-          <ul style="padding-left:18px; display:flex; flex-direction:column; gap:8px;">
-            <li><strong>初始筹码与底注</strong>：每人初始 0 元，输了记为负数；每局开局每人丢 <strong>1</strong> 进底池，打完一局统一计入账面。</li>
-            <li><strong>每轮限注 1~6</strong>：四轮下注每轮每人最多下 <strong>6</strong>（直接点数字 1~6），合计最多 <strong>24</strong>。</li>
-            <li><strong>All-In 规则</strong>：翻牌前下满 <strong>24</strong>，翻牌后下满 <strong>18</strong>，转牌后下满 <strong>12</strong>，河牌轮无 All-In。</li>
-            <li><strong>跑码投票制</strong>：All-In 成局后全员投票跑 <strong>1~3 轮</strong>，平票时由当前牌力最大者决定；多轮逐轮开牌并在右侧显示当轮赢家。</li>
-          </ul>
-        `);
-      });
-
       function renderSettleModal() {
         const s = roomState;
         if (!s) return;
@@ -932,10 +996,13 @@
           : `<button id="btnModalHalf" style="flex:1;padding:10px;border-radius:10px;border:1px solid #eab308;background:rgba(234,179,8,0.16);color:#fde047;font-weight:700;cursor:pointer;">账单除以 2</button>`;
 
         const hostBtns = isHost ? `
-          <div style="display:flex;gap:10px;">
-            ${billActionBtn}
-            <button id="btnModalRestart" style="flex:1;padding:10px;border-radius:10px;border:none;background:#059669;color:#fff;font-weight:700;cursor:pointer;">清零重新开局</button>
-          </div>` : `<p style="font-size:12px;color:#94a3b8;text-align:center;">仅房主可执行「账单除以 2 / 恢复」或「清零重新开局」。</p>`;
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;gap:10px;">
+              ${billActionBtn}
+              <button id="btnModalRestart" style="flex:1;padding:10px;border-radius:10px;border:none;background:#059669;color:#fff;font-weight:700;cursor:pointer;">清零重新开局</button>
+            </div>
+            <button id="btnModalDisband" style="width:100%;padding:10px;border-radius:10px;border:1px solid #ef4444;background:rgba(239,68,68,0.18);color:#fca5a5;font-weight:700;cursor:pointer;">解散房间（使所有识别码失效）</button>
+          </div>` : `<p style="font-size:12px;color:#94a3b8;text-align:center;">仅房主可操作账单或解散房间。</p>`;
 
         openModal('最终账单结算', `
           <p style="margin-bottom:10px;color:#94a3b8;">共完成 ${s.handNumber} 局${s.hasHalvedBill ? '（当前已除以 2）' : ''}：</p>
@@ -952,6 +1019,10 @@
           settleOpen = false;
           el.modalBackdrop.classList.remove('open');
           ws.send(JSON.stringify({ type: 'reset_all_zero' }));
+        });
+        const disbandBtn = document.getElementById('btnModalDisband');
+        if (disbandBtn) disbandBtn.addEventListener('click', () => {
+          ws.send(JSON.stringify({ type: 'disband_room' }));
         });
       }
 

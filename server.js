@@ -173,6 +173,7 @@ function startNewHand(room) {
   clearTimeout(room.runoutTimer);
 
   for (const p of room.players) {
+    clearTimeout(p.disconnectTimer);
     p.sittingOut = !p.connected;
   }
   const eligible = room.players.filter(p => !p.sittingOut);
@@ -250,6 +251,7 @@ function applyAction(room, playerId, action, betVal = 0) {
   const p = room.players[pIdx];
   if (!p || p.folded || p.allIn) return;
 
+  clearTimeout(p.disconnectTimer);
   const toCall = room.currentBet - p.bet;
 
   if (action === 'fold') {
@@ -535,9 +537,9 @@ function executeRunouts(room, numRuns) {
     broadcastRoom(room);
 
     if (idx + 1 < numRuns) {
-      room.runoutTimer = setTimeout(() => revealNext(idx + 1), 1300);
+      room.runoutTimer = setTimeout(() => revealNext(idx + 1), 2100);
     } else {
-      room.runoutTimer = setTimeout(() => resolveShowdown(room), 750);
+      room.runoutTimer = setTimeout(() => resolveShowdown(room), 1100);
     }
   }
   revealNext(0);
@@ -599,6 +601,7 @@ function kickPlayer(room, targetId) {
   if (idx === -1 || targetId === room.hostId) return;
 
   const target = room.players[idx];
+  clearTimeout(target.disconnectTimer);
   const wasTurn = idx === room.currentTurn;
 
   if (target.ws && target.ws.readyState === 1) {
@@ -634,6 +637,18 @@ function kickPlayer(room, targetId) {
   }
 
   broadcastRoom(room);
+}
+
+function disbandRoom(room) {
+  clearTimeout(room.runoutTimer);
+  for (const p of room.players) {
+    clearTimeout(p.disconnectTimer);
+    if (p.ws && p.ws.readyState === 1) {
+      p.ws.send(JSON.stringify({ type: 'room_disbanded', message: '房主已解散房间，所有识别码已失效' }));
+      p.ws.close();
+    }
+  }
+  rooms.delete(room.code);
 }
 
 // ================== State Serialization ==================
@@ -716,7 +731,21 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server });
 
+// WebSocket heartbeat to keep mobile & cloud proxy connections alive
+const heartbeatInterval = setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 20000);
+
+wss.on('close', () => clearInterval(heartbeatInterval));
+
 wss.on('connection', ws => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
   let boundRoom = null;
   let boundPlayer = null;
 
@@ -724,16 +753,26 @@ wss.on('connection', ws => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
 
+    if (msg.type === 'ping') {
+      ws.send(JSON.stringify({ type: 'pong' }));
+      return;
+    }
+
     if (msg.type === 'create_room') {
       if (String(msg.adminPassword || '') !== ADMIN_PASSWORD) {
         ws.send(JSON.stringify({ type: 'error', message: '管理员密码错误，无法创建房间' }));
+        return;
+      }
+      const pin = String(msg.pin || '').trim();
+      if (!/^\d{4}$/.test(pin)) {
+        ws.send(JSON.stringify({ type: 'error', message: '请输入 4 位数字识别码' }));
         return;
       }
       const name = String(msg.name || '房主').trim().slice(0, 14) || '房主';
       const room = createRoom();
       const player = {
         id: crypto.randomUUID(),
-        token: crypto.randomUUID(),
+        pin,
         name,
         chips: 0,
         chipsBackup: 0,
@@ -745,6 +784,7 @@ wss.on('connection', ws => {
         sittingOut: false,
         actedThisRound: false,
         connected: true,
+        disconnectTimer: null,
         lastAction: '',
         ws
       };
@@ -752,7 +792,7 @@ wss.on('connection', ws => {
       room.hostId = player.id;
       boundRoom = room;
       boundPlayer = player;
-      ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: player.id, token: player.token }));
+      ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: player.id, pin: player.pin }));
       broadcastRoom(room);
     }
 
@@ -760,21 +800,34 @@ wss.on('connection', ws => {
       const code = String(msg.roomCode || '').trim().toUpperCase();
       const room = rooms.get(code);
       if (!room) {
-        ws.send(JSON.stringify({ type: 'error', message: `未找到房间 ${code}` }));
+        ws.send(JSON.stringify({ type: 'error', message: `未找到房间 ${code}（或房间已解散）` }));
         return;
       }
 
-      if (msg.token) {
-        const existing = room.players.find(p => p.token === msg.token);
-        if (existing) {
-          existing.ws = ws;
-          existing.connected = true;
-          boundRoom = room;
-          boundPlayer = existing;
-          ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: existing.id, token: existing.token }));
-          broadcastRoom(room);
-          return;
+      const pin = String(msg.pin || '').trim();
+      if (!/^\d{4}$/.test(pin)) {
+        ws.send(JSON.stringify({ type: 'error', message: '请输入 4 位数字识别码' }));
+        return;
+      }
+
+      const name = String(msg.name || '').trim().slice(0, 14);
+
+      // Rejoin by 4-digit PIN inside this room
+      const existing = room.players.find(p => p.pin === pin);
+      if (existing) {
+        clearTimeout(existing.disconnectTimer);
+        if (existing.ws && existing.ws !== ws && existing.ws.readyState === 1) {
+          existing.ws.close();
         }
+        existing.ws = ws;
+        existing.connected = true;
+        if (name) existing.name = name;
+        boundRoom = room;
+        boundPlayer = existing;
+        addLog(room, `${existing.name} 使用识别码重新回到房间`);
+        ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: existing.id, pin: existing.pin }));
+        broadcastRoom(room);
+        return;
       }
 
       if (room.players.length >= 8) {
@@ -782,12 +835,12 @@ wss.on('connection', ws => {
         return;
       }
 
-      const name = String(msg.name || `玩家${room.players.length + 1}`).trim().slice(0, 14);
+      const finalName = name || `玩家${room.players.length + 1}`;
       const inGame = !['lobby', 'showdown'].includes(room.stage);
       const player = {
         id: crypto.randomUUID(),
-        token: crypto.randomUUID(),
-        name,
+        pin,
+        name: finalName,
         chips: 0,
         chipsBackup: 0,
         cards: [],
@@ -798,6 +851,7 @@ wss.on('connection', ws => {
         sittingOut: inGame,
         actedThisRound: false,
         connected: true,
+        disconnectTimer: null,
         lastAction: inGame ? '等待下局' : '',
         ws
       };
@@ -805,7 +859,7 @@ wss.on('connection', ws => {
       boundRoom = room;
       boundPlayer = player;
       addLog(room, `${player.name} 加入了房间`);
-      ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: player.id, token: player.token }));
+      ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: player.id, pin: player.pin }));
       broadcastRoom(room);
     }
 
@@ -869,21 +923,31 @@ wss.on('connection', ws => {
       addLog(boundRoom, '房主已清零重新开局', true);
       startNewHand(boundRoom);
     }
+
+    else if (msg.type === 'disband_room') {
+      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
+      disbandRoom(boundRoom);
+    }
   });
 
   ws.on('close', () => {
     if (!boundRoom || !boundPlayer) return;
+    if (boundPlayer.ws !== ws) return; // Already replaced by a newer reconnected socket
     if (!boundRoom.players.some(p => p.id === boundPlayer.id)) return;
     boundPlayer.connected = false;
     boundPlayer.ws = null;
-    addLog(boundRoom, `${boundPlayer.name} 断开连接`);
+    addLog(boundRoom, `${boundPlayer.name} 暂时断线（可通过识别码重连）`);
 
+    // 30s grace period before auto-folding if it's their turn
     const idx = boundRoom.players.findIndex(p => p.id === boundPlayer.id);
     if (!['lobby', 'showdown', 'choose_runs', 'running_out'].includes(boundRoom.stage) && idx === boundRoom.currentTurn) {
-      applyAction(boundRoom, boundPlayer.id, 'fold');
-    } else {
-      broadcastRoom(boundRoom);
+      boundPlayer.disconnectTimer = setTimeout(() => {
+        if (boundPlayer && !boundPlayer.connected && boundRoom.players.some(p => p.id === boundPlayer.id)) {
+          applyAction(boundRoom, boundPlayer.id, 'fold');
+        }
+      }, 30000);
     }
+    broadcastRoom(boundRoom);
   });
 });
 
