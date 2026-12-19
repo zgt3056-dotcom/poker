@@ -1,15 +1,9 @@
 {
-  "name": "tianshen-poker-online",
-  "version": "1.0.0",
-  "description": "天神のPoker - 线上联机版",
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
-  },
-  "engines": {
-    "node": ">=18.0.0"
-  }
+  "name": "tenjin-poker",
+  "version": "2.0.0",
+  "private": true,
+  "description": "天神のPoker · 好友积分桌",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.js" }
 }
+

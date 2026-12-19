@@ -1,956 +1,381 @@
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
-const { WebSocketServer } = require('ws');
-
-const PORT = process.env.PORT || 3000;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '262626';
-
-// ================== Card & Hand Evaluator ==================
-const SUITS = ['s', 'h', 'd', 'c'];
-const SUIT_SYM = { s: '♠', h: '♥', d: '♦', c: '♣' };
-const RANK_LABELS = {
-  2: '2', 3: '3', 4: '4', 5: '5', 6: '6', 7: '7', 8: '8',
-  9: '9', 10: '10', 11: 'J', 12: 'Q', 13: 'K', 14: 'A'
-};
-const HAND_NAMES = [
-  '高牌', '一对', '两对', '三条', '顺子',
-  '同花', '葫芦', '四条', '同花顺', '皇家同花顺'
-];
-const ALLIN_CAP = { preflop: 24, flop: 18, turn: 12, river: 0 };
-
-function createDeck() {
-  const deck = [];
-  for (const suit of SUITS) {
-    for (let rank = 2; rank <= 14; rank++) {
-      deck.push({ rank, suit, id: `${rank}${suit}` });
-    }
-  }
-  for (let i = deck.length - 1; i > 0; i--) {
-    const j = crypto.randomInt(0, i + 1);
-    [deck[i], deck[j]] = [deck[j], deck[i]];
-  }
-  return deck;
+'use strict';
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomInt, randomBytes } = require('node:crypto');
+const ADMIN = process.env.ADMIN_PASSWORD || '262626';
+const rooms = new Map(), limits = new Map();
+const secret = () => randomBytes(24).toString('hex');
+const labels = ['翻牌前','翻牌','转牌','河牌'];
+const kinds = ['高牌','一对','两对','三条','顺子','同花','葫芦','四条','同花顺','皇家同花顺'];
+// Integer units enable exact splits among up to eight winners on up to three boards.
+const UNIT = 5040;
+const points = n => n / UNIT;
+function check(ok, msg='无效操作', status=400) {
+  if (!ok) throw Object.assign(new Error(msg), {status});
 }
-
-function evaluate5(cards) {
-  const ranks = cards.map(c => c.rank).sort((a, b) => b - a);
-  const isFlush = cards.every(c => c.suit === cards[0].suit);
-  let isStraight = false, straightHigh = 0;
-  const uniq = [...new Set(ranks)];
-  if (uniq.length === 5) {
-    if (uniq[0] - uniq[4] === 4) { isStraight = true; straightHigh = uniq[0]; }
-    else if (uniq[0] === 14 && uniq[1] === 5 && uniq[2] === 4 && uniq[3] === 3 && uniq[4] === 2) {
-      isStraight = true; straightHigh = 5;
-    }
+function shuffled() {
+  const d = Array.from({length:52}, (_,i)=>i);
+  for (let i=51;i>0;i--) {
+    const j=randomInt(i+1);
+    [d[i], d[j]]=[d[j],d[i]];
   }
+  return d;
+}
+const rank = c => c%13+2;
+const suit = c => Math.floor(c/13);
+function compare(a,b) {
+  for(let i=0;i<a.length;i++) if(a[i]!==b[i]) return a[i]-b[i];
+  return 0;
+}
+function evaluate(cards) {
   const counts = new Map();
-  for (const r of ranks) counts.set(r, (counts.get(r) || 0) + 1);
-  const groups = [...counts.entries()].sort((a, b) => b[1] !== a[1] ? b[1] - a[1] : b[0] - a[0]);
-
-  let cat = 0, tie = [];
-  if (isFlush && isStraight) { cat = straightHigh === 14 ? 9 : 8; tie = [straightHigh]; }
-  else if (groups[0][1] === 4) { cat = 7; tie = [groups[0][0], groups[1][0]]; }
-  else if (groups[0][1] === 3 && groups[1][1] === 2) { cat = 6; tie = [groups[0][0], groups[1][0]]; }
-  else if (isFlush) { cat = 5; tie = ranks; }
-  else if (isStraight) { cat = 4; tie = [straightHigh]; }
-  else if (groups[0][1] === 3) { cat = 3; tie = [groups[0][0], groups[1][0], groups[2][0]]; }
-  else if (groups[0][1] === 2 && groups[1][1] === 2) { cat = 2; tie = [groups[0][0], groups[1][0], groups[2][0]]; }
-  else if (groups[0][1] === 2) { cat = 1; tie = [groups[0][0], groups[1][0], groups[2][0], groups[3][0]]; }
-  else { cat = 0; tie = ranks; }
-
-  let score = cat;
-  for (let i = 0; i < 5; i++) score = score * 15 + (tie[i] || 0);
-  return { cat, tie, score, cards, name: HAND_NAMES[cat] };
+  for(const c of cards) counts.set(rank(c),(counts.get(rank(c))||0)+1);
+  const ranks=[...counts.keys()].sort((a,b)=>counts.get(b)-counts.get(a)||b-a);
+  const first=counts.get(ranks[0]), second=counts.get(ranks[1]);
+  const flush=cards.length===5 && cards.every(c=>suit(c)===suit(cards[0]));
+  let high=0;
+  if(ranks.length===5) {
+    if(ranks[0]-ranks[4]===4) high=ranks[0];
+    else if(ranks[0]===14 && ranks[1]===5) high=5;
+  }
+  if(flush&&high) return [high===14?9:8,high];
+  if(first===4) return [7,...ranks];
+  if(first===3&&second===2) return [6,...ranks];
+  if(flush) return [5,...ranks];
+  if(high) return [4,high];
+  return [first===3?3:first===2?(second===2?2:1):0,...ranks];
 }
-
-function evaluateBestHand(cards) {
-  if (cards.length < 5) {
-    const sorted = [...cards].sort((a, b) => b.rank - a.rank);
-    if (sorted.length === 2 && sorted[0].rank === sorted[1].rank) {
-      return { cat: 1, name: `口袋对子 (${RANK_LABELS[sorted[0].rank]})`, cards: sorted, score: 0 };
+function best(cards) {
+  if(cards.length<=5) return evaluate(cards);
+  let result=[-1];
+  for(let i=0;i<cards.length;i++) {
+    const next=best(cards.filter((_,j)=>i!==j));
+    if(compare(next,result)>0) result=next;
+  }
+  return result;
+}
+function winners(players, board) {
+  let top=[-1], list=[];
+  for(const p of players) {
+    const value=best([...p.cards,...board]), diff=compare(value,top);
+    if(diff>0) { list=[]; top=value; }
+    if(diff>=0) list.push(p);
+  }
+  return {list,kind:kinds[top[0]]};
+}
+function newRoom(id) {
+  return {id,players:[],archive:[],serial:0,button:-1,hand:0,stage:'idle',street:0,
+    board:[],runs:[],logs:[],history:[],ver:0,epoch:0,deadline:0,turn:null,seen:Date.now(),waiters:new Set()};
+}
+const live = r => r.players.filter(p=>!p.removed);
+const dealt = r => r.players.filter(p=>p.cards.length);
+const active = r => dealt(r).filter(p=>!p.fold);
+const pot = r => dealt(r).reduce((s,p)=>s+p.paid,0);
+const cap = r => 24-6*r.street;
+const busy = r => !['idle','done'].includes(r.stage);
+const eligible = r => live(r).filter(p=>p.online&&!p.away);
+function log(r,msg) {
+  r.logs.unshift(msg);
+  if(r.logs.length>80) r.logs.pop();
+}
+function add(r,name,pin) {
+  check(live(r).length<8,'房间已满，最多 8 人');
+  check(typeof name==='string' && name.trim() && [...name.trim()].length<=10 && !/[\p{Cc}\p{Cf}]/u.test(name),'请填写 1–10 个字符的昵称');
+  check(!live(r).some(p=>p.name===name.trim()),'昵称已使用，请换一个昵称');
+  const p={id:++r.serial,name:name.trim(),pin,token:secret(),online:true,last:Date.now(),away:false,
+    cards:[],fold:false,bet:0,paid:0,score:0,delta:0,move:'',vote:0};
+  r.players.push(p);
+  log(r,p.name+' 加入牌桌');
+  return p;
+}
+function nextAfter(players,id) {
+  return players.find(p=>p.id>id)||players[0];
+}
+function start(r) {
+  check(!busy(r),'本局仍在进行');
+  const seated=eligible(r);
+  check(seated.length>=2,'至少需要 2 位在线且未暂离的玩家');
+  const dealer=nextAfter(seated,r.button);
+  Object.assign(r,{button:dealer.id,hand:r.hand+1,deck:shuffled(),stage:'play',street:0,board:[],
+    runs:[],total:0,logs:[],max:0,min:1,deadline:0,bonus:[],event:null,decision:'',epoch:r.epoch+1});
+  for(const p of r.players) Object.assign(p,{cards:[],fold:false,bet:0,paid:seated.includes(p)?1:0,move:'',pending:seated.includes(p),vote:0,delta:0});
+  const cut=seated.indexOf(dealer)+1, order=seated.slice(cut).concat(seated.slice(0,cut));
+  for(let i=0;i<2;i++) for(const p of order) p.cards.push(r.deck.pop());
+  r.turn=seated.length===2?dealer.id:order[0].id;
+  log(r,'第 '+r.hand+' 局 · '+seated.length+' 人各付前注 1');
+}
+function dealStreet(deck,board) {
+  deck.pop(); // burn
+  board.push(...deck.splice(board.length? -1 : -3));
+}
+function result(r,board) {
+  const {list,kind}=winners(active(r),board);
+  return {board,ids:list.map(p=>p.id),names:list.map(p=>p.name),kind};
+}
+function is27(cards) {
+  return cards.length===2 && suit(cards[0])!==suit(cards[1]) && cards.map(rank).sort().join('')==='27';
+}
+function settle(r) {
+  if(r.stage==='done') return;
+  const players=dealt(r), earned=new Set();
+  for(const p of players) p.delta=-p.paid*UNIT;
+  for(const row of r.runs) {
+    const amount=pot(r)*UNIT/r.runs.length/row.ids.length;
+    for(const p of players) if(row.ids.includes(p.id)) {
+      p.delta+=amount;
+      if(is27(p.cards)) earned.add(p);
     }
-    return { cat: 0, name: sorted.length ? `高牌 (${RANK_LABELS[sorted[0].rank]})` : '', cards: sorted, score: 0 };
   }
-  let best = null;
-  const n = cards.length;
-  for (let a = 0; a < n - 4; a++)
-    for (let b = a + 1; b < n - 3; b++)
-      for (let c = b + 1; c < n - 2; c++)
-        for (let d = c + 1; d < n - 1; d++)
-          for (let e = d + 1; e < n; e++) {
-            const res = evaluate5([cards[a], cards[b], cards[c], cards[d], cards[e]]);
-            if (!best || res.score > best.score) best = res;
-          }
-  return best;
-}
-
-function describeHand(res) {
-  if (!res) return '';
-  const t = res.tie || [];
-  switch (res.cat) {
-    case 9: return '皇家同花顺';
-    case 8: return `同花顺 (${RANK_LABELS[t[0]]}高)`;
-    case 7: return `四条 (${RANK_LABELS[t[0]]})`;
-    case 6: return `葫芦 (${RANK_LABELS[t[0]]}带${RANK_LABELS[t[1]]})`;
-    case 5: return `同花 (${RANK_LABELS[t[0]]}高)`;
-    case 4: return `顺子 (${RANK_LABELS[t[0]]}高)`;
-    case 3: return `三条 (${RANK_LABELS[t[0]]})`;
-    case 2: return `两对 (${RANK_LABELS[t[0]]}&${RANK_LABELS[t[1]]})`;
-    case 1: return `一对 (${RANK_LABELS[t[0]]})`;
-    default: return `高牌 (${RANK_LABELS[t[0]]})`;
+  r.bonus=[...earned].map(p=>p.name);
+  for(const p of earned) for(const q of players) if(p!==q) {
+    q.delta-=2*UNIT; p.delta+=2*UNIT;
   }
+  for(const p of players) p.score+=p.delta;
+  r.stage='done'; r.deadline=0; r.turn=null; r.epoch++;
+  log(r,'本局结算 · 底池 '+pot(r)+(earned.size?' · 杂色 27 奖励 '+r.bonus.join('、'):''));
+  r.history.unshift({hand:r.hand,pot:pot(r),runs:r.runs,bonus:r.bonus,rows:players.map(p=>({name:p.name,delta:points(p.delta)})),logs:[...r.logs]});
+  r.history.length=Math.min(20,r.history.length);
+  archiveRemoved(r);
 }
-
-function getCurrentHandScore(room, p) {
-  if (room.community.length >= 3) {
-    return evaluateBestHand([...p.cards, ...room.community]).score;
+function archiveRemoved(r) {
+  for(const p of r.players.filter(p=>p.removed)) r.archive.push({id:p.id,name:p.name,score:points(p.score)});
+  r.players=live(r);
+}
+function advance(r,after) {
+  const left=active(r);
+  if(left.length===1) {
+    r.runs=[{board:r.board,ids:[left[0].id],names:[left[0].name],kind:'其余弃牌'}];
+    settle(r);return;
   }
-  const r1 = Math.max(p.cards[0].rank, p.cards[1].rank);
-  const r2 = Math.min(p.cards[0].rank, p.cards[1].rank);
-  return (r1 === r2 ? 1 : 0) * 1000 + r1 * 20 + r2;
-}
-
-// ================== Room Management ==================
-const rooms = new Map();
-
-function genRoomCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 6; i++) code += chars[crypto.randomInt(0, chars.length)];
-  return rooms.has(code) ? genRoomCode() : code;
-}
-
-function createRoom() {
-  const code = genRoomCode();
-  const room = {
-    code,
-    players: [],
-    hostId: null,
-    dealerIdx: 0,
-    deck: [],
-    community: [],
-    boards: [],
-    boardWinners: [],
-    revealedBoardsCount: 0,
-    newlyDealtIds: [],
-    stage: 'lobby',
-    currentTurn: -1,
-    currentBet: 0,
-    allInActive: false,
-    pot: 0,
-    votes: new Map(),
-    winningCardIds: [],
-    winnerIds: [],
-    statusMsg: '等待玩家加入...',
-    logs: [],
-    handNumber: 0,
-    hasHalvedBill: false,
-    runoutTimer: null,
-    lastEvent: null
-  };
-  rooms.set(code, room);
-  return room;
-}
-
-function addLog(room, text, emph = false) {
-  room.logs.unshift({ text, emph });
-  if (room.logs.length > 100) room.logs.pop();
-}
-
-function nextEligibleIdx(room, fromIdx, pred) {
-  const n = room.players.length;
-  if (n === 0) return -1;
-  for (let step = 1; step <= n; step++) {
-    const idx = (fromIdx + step) % n;
-    if (pred(room.players[idx])) return idx;
+  const pending=left.filter(p=>p.pending);
+  if(pending.length) {r.turn=nextAfter(pending,after).id;return;}
+  if(r.street<3 && r.max===cap(r)) {
+    r.stage='vote';r.turn=null;r.deadline=Date.now()+45000;
+    log(r,'下满成局 · 请投票选择跑码次数');
+    decide(r);return;
   }
-  return -1;
+  if(r.street===3) {
+    r.runs=[result(r,r.board)];settle(r);return;
+  }
+  r.street++;r.max=0;r.min=1;
+  for(const p of dealt(r)) {
+    p.bet=0;
+    if(!p.fold) {p.pending=true;p.move='';}
+  }
+  dealStreet(r.deck,r.board);
+  r.turn=nextAfter(left,r.button).id;
+  log(r,labels[r.street]+'圈');
+}
+function act(r,p,move,n) {
+  check(r.stage==='play' && p.id===r.turn && !p.fold,'还没轮到你');
+  let cost=0;
+  if(move==='fold') {p.fold=true;p.move='弃牌';}
+  else if(move==='check') {check(p.bet===r.max,'需要跟注或弃牌');p.move='过牌';}
+  else if(move==='call') {cost=r.max-p.bet;check(cost>0,'无需跟注');p.move='跟注 '+cost;}
+  else {
+    if(move==='all') {check(r.street<3,'河牌不能下满');n=cap(r);}
+    else check(move==='raise' && Number.isInteger(n) && n>=1 && n<=6 && n>=r.max+r.min,'无效下注额');
+    check(n>r.max,'不能重复下注');
+    cost=n-p.bet;p.move=move==='all'?'下满 '+n:(r.max?'加到 ':'下注 ')+n;
+    r.min=n-r.max;r.max=n;
+    for(const q of active(r)) q.pending=true;
+  }
+  p.bet+=cost;p.paid+=cost;p.pending=false;
+  r.event={seq:++r.epoch,id:p.id,cost,msg:p.move,at:Date.now()};
+  log(r,p.name+' · '+p.move);
+  advance(r,p.id);
+}
+function decide(r) {
+  const left=active(r);
+  if(!left.every(p=>p.vote)) return;
+  const counts=[1,2,3].map(n=>left.filter(p=>p.vote===n).length);
+  const tied=left.filter(p=>counts[p.vote-1]===Math.max(...counts));
+  const {list}=winners(tied,r.board);
+  const chosen=nextAfter(list,r.button);
+  r.total=chosen.vote;r.stage='run';r.epoch++;
+  r.decision=new Set(tied.map(p=>p.vote)).size>1?'平票 · 按 '+chosen.name+' 的选择':'投票结果';
+  log(r,r.decision+' · 跑 '+r.total+' 次');
+  reveal(r);
+}
+function reveal(r) {
+  const board=[...r.board];
+  while(board.length<5) dealStreet(r.deck,board);
+  const row=result(r,board);
+  r.runs.push(row);
+  log(r,'第 '+r.runs.length+' 次 · '+row.names.join('、')+' · '+row.kind);
+  r.deadline=Date.now()+(r.runs.length===r.total?1100:2100);
+}
+function kick(r,p) {
+  check(p && p.id!==1,'无法移除此玩家');
+  p.removed=true;p.token=null;p.pin=null;p.online=false;
+  log(r,p.name+' 被移出房间');
+  if(!busy(r)) {
+    // Keep the finished hand visible, but free the seat immediately.
+    if(p.paid) r.pastPot=(r.pastPot||0)+p.paid;
+    archiveRemoved(r);
+  } else if(r.stage==='play'&&p.cards.length&&!p.fold && !(r.street<3 && p.bet===cap(r))) {
+    p.fold=true;p.pending=false;p.move='弃牌';
+    if(r.turn===p.id||active(r).length===1) {r.epoch++;advance(r,p.id);}
+  }
+  if(r.stage==='vote'&&!p.vote) {p.vote=1;decide(r);}
 }
 
-function startNewHand(room) {
-  clearTimeout(room.runoutTimer);
-
-  for (const p of room.players) {
-    clearTimeout(p.disconnectTimer);
-    p.sittingOut = !p.connected;
+// Only send a player's own cards, or hands exposed during a showdown.
+function view(r,me) {
+  const show=r.stage==='run'||(r.stage==='done'&&r.runs[0]?.kind!=='其余弃牌');
+  return {room:r.id,ver:r.ver,epoch:r.epoch,you:me.id,host:1,button:r.button,hand:r.hand,
+    stage:r.stage,street:r.street,label:labels[r.street],turn:r.turn,board:r.board,
+    pot:r.stage==='done'?r.history[0].pot:pot(r),max:r.max||0,min:r.min||1,cap:cap(r),
+    logs:r.logs.slice(0,8),event:r.event,history:r.history,archive:r.archive,
+    remaining:Math.max(0,r.deadline-Date.now()),total:r.total,decision:r.decision,runs:r.runs,
+    bonus:r.bonus,ready:eligible(r).length,
+    strength:me.cards.length&&!me.fold?kinds[best([...me.cards,...r.board])[0]]:'',
+    players:live(r).map(p=>({id:p.id,name:p.name,online:p.online,away:p.away,score:points(p.score),
+      bet:p.bet,paid:p.paid,fold:p.fold,delta:points(p.delta),move:p.move,playing:!!p.cards.length,
+      cards:p===me||(show&&!p.fold)?p.cards:[],vote:p===me||show?p.vote:(p.vote?-1:0)}))};
+}
+function reply(res,data,status=200) {
+  if(res.destroyed||res.writableEnded) return;
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
+  res.end(JSON.stringify(data));
+}
+function update(r) {
+  r.ver++;
+  for(const w of r.waiters) w.finish();
+}
+function closeRoom(r) {
+  rooms.delete(r.id);
+  for(const w of r.waiters) w.finish();
+}
+function poll(r,p,token,res) {
+  const waiter={finish(){
+    clearTimeout(timer); r.waiters.delete(waiter);
+    if(!rooms.has(r.id)) reply(res,{error:'房间已解散或已过期'},410);
+    else if(p.token!==token) reply(res,{error:p.removed?'你已被移出房间':'座位已在另一设备登录'},401);
+    else reply(res,view(r,p));
+  }};
+  const timer=setTimeout(waiter.finish,14000);
+  r.waiters.add(waiter);
+  res.once('close',()=>{clearTimeout(timer);r.waiters.delete(waiter);});
+}
+function tick(r,now) {
+  if(now-r.seen>86400000) return closeRoom(r);
+  let changed=false;
+  for(const p of live(r)) if(p.online && now-p.last>40000) {
+    p.online=false;changed=true;
   }
-  const eligible = room.players.filter(p => !p.sittingOut);
-  if (eligible.length < 2) {
-    room.stage = 'lobby';
-    room.statusMsg = '在线玩家不足 2 人，等待朋友加入...';
-    broadcastRoom(room);
-    return;
+  if(r.stage==='play') {
+    const p=r.players.find(p=>p.id===r.turn);
+    if(!p.online && now-p.last>75000) {
+      act(r,p,p.bet===r.max?'check':'fold');
+      changed=true;
+    }
+  } else if(r.deadline && now>=r.deadline) {
+    if(r.stage==='vote') {
+      for(const p of active(r)) p.vote||=1;
+      decide(r);
+    } else if(r.stage==='run') {
+      if(r.runs.length===r.total) settle(r);else reveal(r);
+    }
+    changed=true;
   }
-
-  room.handNumber++;
-  room.hasHalvedBill = false;
-  room.deck = createDeck();
-  room.community = [];
-  room.boards = [];
-  room.boardWinners = [];
-  room.revealedBoardsCount = 0;
-  room.newlyDealtIds = [];
-  room.winningCardIds = [];
-  room.winnerIds = [];
-  room.stage = 'preflop';
-  room.currentBet = 0;
-  room.allInActive = false;
-  room.pot = 0;
-  room.votes = new Map();
-
-  if (room.handNumber > 1) {
-    room.dealerIdx = nextEligibleIdx(room, room.dealerIdx, p => !p.sittingOut);
+  if(changed) update(r);
+}
+function guard(key,max) {
+  let x=limits.get(key);
+  if(!x||x.until<Date.now()) {x={n:0,until:Date.now()+60000};limits.set(key,x);}
+  check(++x.n<=max,'尝试次数过多，请稍后再试',429);
+}
+function enter(b,ip,res) {
+  check(typeof b.pin==='string'&&/^\d{4}$/.test(b.pin),'识别码须为 4 位数字');
+  let r,p;
+  if(b.action==='create') {
+    if(b.password!==ADMIN) {guard('admin'+ip,8);check(false,'管理员密码不正确');}
+    check(rooms.size<2000,'房间数量已达上限');
+    let id;
+    do{id=String(randomInt(100000,1000000));}while(rooms.has(id));
+    r=newRoom(id);p=add(r,b.name,b.pin);rooms.set(id,r);
   } else {
-    room.dealerIdx = room.players.findIndex(p => !p.sittingOut);
-  }
-
-  for (const p of room.players) {
-    p.cards = [];
-    p.bet = 0;
-    p.totalContributed = p.sittingOut ? 0 : 1;
-    p.folded = p.sittingOut;
-    p.allIn = false;
-    p.actedThisRound = false;
-    p.lastAction = p.sittingOut ? '暂离' : '底注 1';
-    if (!p.sittingOut) room.pot += 1;
-  }
-
-  addLog(room, `--- 第 ${room.handNumber} 局 (庄家: ${room.players[room.dealerIdx].name}，每人丢 1 进底池) ---`, true);
-
-  for (let r = 0; r < 2; r++) {
-    for (let s = 1; s <= room.players.length; s++) {
-      const idx = (room.dealerIdx + s) % room.players.length;
-      if (!room.players[idx].sittingOut) {
-        room.players[idx].cards.push(room.deck.pop());
-      }
-    }
-  }
-
-  room.currentTurn = nextEligibleIdx(room, room.dealerIdx, p => !p.folded && !p.allIn);
-  const turnP = room.players[room.currentTurn];
-  room.statusMsg = turnP ? `轮到 ${turnP.name} 行动` : '准备中';
-  room.lastEvent = { id: Date.now() + Math.random(), type: 'ante' };
-  broadcastRoom(room);
-}
-
-function settleHandLedger(room, winTotals) {
-  room.hasHalvedBill = false;
-  for (const p of room.players) {
-    if (p.sittingOut) continue;
-    const won = winTotals.get(p.id) || 0;
-    p.chips = Number((p.chips + (won - p.totalContributed)).toFixed(2));
-  }
-}
-
-function applyAction(room, playerId, action, betVal = 0) {
-  if (['lobby', 'showdown', 'choose_runs', 'running_out'].includes(room.stage)) return;
-  const pIdx = room.players.findIndex(p => p.id === playerId);
-  if (pIdx !== room.currentTurn) return;
-  const p = room.players[pIdx];
-  if (!p || p.folded || p.allIn) return;
-
-  clearTimeout(p.disconnectTimer);
-  const toCall = room.currentBet - p.bet;
-
-  if (action === 'fold') {
-    p.folded = true;
-    p.actedThisRound = true;
-    p.lastAction = '✕ 弃牌';
-    addLog(room, `${p.name} 弃牌`);
-    room.lastEvent = { id: Date.now() + Math.random(), type: 'fold', playerId: p.id };
-  } else if (action === 'check') {
-    if (toCall > 0) return;
-    p.actedThisRound = true;
-    p.lastAction = '✓ 过牌';
-    addLog(room, `${p.name} 过牌`);
-    room.lastEvent = { id: Date.now() + Math.random(), type: 'check', playerId: p.id };
-  } else if (action === 'call') {
-    if (toCall <= 0) return;
-    p.totalContributed += toCall;
-    p.bet += toCall;
-    room.pot += toCall;
-    p.actedThisRound = true;
-    if (room.allInActive) {
-      p.allIn = true;
-      p.lastAction = `跟满 All-In (${p.bet})`;
-      addLog(room, `${p.name} 跟注 All-In 补齐 ${toCall}`, true);
+    guard('enter'+ip,60);
+    r=rooms.get(b.room);check(r,'房间不存在，请确认房号');
+    p=live(r).find(p=>p.pin===b.pin);
+    if(b.action==='recover') {
+      if(!p) {guard('pin'+ip+r.id,8);check(false,'未找到该座位，请检查识别码');}
+      p.token=secret();p.online=true;p.last=Date.now();
     } else {
-      p.lastAction = `跟注 ${p.bet}`;
-      addLog(room, `${p.name} 跟注 ${toCall} (本轮共 ${p.bet})`);
-    }
-    room.lastEvent = { id: Date.now() + Math.random(), type: 'chip', playerId: p.id, count: Math.min(4, Math.ceil(toCall / 3)) };
-  } else if (action === 'bet') {
-    if (room.allInActive) return;
-    const val = Number(betVal);
-    if (!Number.isInteger(val) || val <= room.currentBet || val > 6) return;
-    const added = val - p.bet;
-    p.totalContributed += added;
-    p.bet = val;
-    room.pot += added;
-    p.actedThisRound = true;
-    const isOpening = room.currentBet === 0;
-    room.currentBet = val;
-    for (const other of room.players) {
-      if (other.id !== p.id && !other.folded && !other.allIn) other.actedThisRound = false;
-    }
-    p.lastAction = isOpening ? `下注 ${val}` : `加注到 ${val}`;
-    addLog(room, `${p.name} ${p.lastAction}`);
-    room.lastEvent = { id: Date.now() + Math.random(), type: 'chip', playerId: p.id, count: Math.min(4, Math.ceil(added / 2)) };
-  } else if (action === 'allin') {
-    const cap = ALLIN_CAP[room.stage];
-    if (!cap || room.allInActive) return;
-    const added = cap - p.bet;
-    p.totalContributed += added;
-    p.bet = cap;
-    room.pot += added;
-    p.allIn = true;
-    p.actedThisRound = true;
-    room.allInActive = true;
-    room.currentBet = cap;
-    for (const other of room.players) {
-      if (other.id !== p.id && !other.folded && !other.allIn) other.actedThisRound = false;
-    }
-    p.lastAction = `All-In ${cap}`;
-    addLog(room, `${p.name} 选择 All-In 下满 ${cap}！`, true);
-    room.lastEvent = { id: Date.now() + Math.random(), type: 'allin', playerId: p.id, cap, count: 5 };
-  } else {
-    return;
-  }
-
-  advanceAfterAction(room);
-}
-
-function advanceAfterAction(room) {
-  const inHand = room.players.filter(p => !p.folded);
-  if (inHand.length === 0) {
-    room.stage = 'lobby';
-    room.currentTurn = -1;
-    broadcastRoom(room);
-    return;
-  }
-  if (inHand.length === 1) {
-    const winner = inHand[0];
-    settleHandLedger(room, new Map([[winner.id, room.pot]]));
-    const net = room.pot - winner.totalContributed;
-    winner.lastAction = `赢 +${room.pot} (净+${net})`;
-    room.winnerIds = [winner.id];
-    room.stage = 'showdown';
-    room.currentTurn = -1;
-    room.statusMsg = `本局结束：${winner.name} 赢得底池 ${room.pot}！`;
-    addLog(room, `${winner.name} 赢得底池 ${room.pot}（其余玩家弃牌）`, true);
-    broadcastRoom(room);
-    return;
-  }
-
-  const needAction = inHand.filter(p => !p.allIn && (!p.actedThisRound || p.bet < room.currentBet));
-  if (needAction.length === 0) {
-    if (room.allInActive) {
-      if (room.community.length < 5) {
-        room.stage = 'choose_runs';
-        room.currentTurn = -1;
-        room.votes = new Map();
-        room.statusMsg = `全押已成局！请所有未弃牌玩家投票选择跑码轮数（0/${inHand.length}）`;
-        broadcastRoom(room);
-      } else {
-        room.boards = [room.community];
-        resolveShowdown(room);
-      }
-      return;
-    }
-    advanceStage(room);
-    return;
-  }
-
-  room.currentTurn = nextEligibleIdx(
-    room,
-    room.currentTurn,
-    p => !p.folded && !p.allIn && (!p.actedThisRound || p.bet < room.currentBet)
-  );
-  room.statusMsg = `轮到 ${room.players[room.currentTurn].name} 行动`;
-  broadcastRoom(room);
-}
-
-function advanceStage(room) {
-  for (const p of room.players) {
-    p.bet = 0;
-    p.actedThisRound = false;
-    if (!p.folded) p.lastAction = '';
-  }
-  room.currentBet = 0;
-  room.newlyDealtIds = [];
-
-  if (room.stage === 'preflop') {
-    room.stage = 'flop';
-    for (let i = 0; i < 3; i++) {
-      const c = room.deck.pop();
-      room.community.push(c);
-      room.newlyDealtIds.push(c.id);
-    }
-    addLog(room, `翻牌: ${room.community.map(c => RANK_LABELS[c.rank] + SUIT_SYM[c.suit]).join(' ')}`);
-  } else if (room.stage === 'flop') {
-    room.stage = 'turn';
-    const c = room.deck.pop();
-    room.community.push(c);
-    room.newlyDealtIds.push(c.id);
-    addLog(room, `转牌: ${RANK_LABELS[c.rank] + SUIT_SYM[c.suit]}`);
-  } else if (room.stage === 'turn') {
-    room.stage = 'river';
-    const c = room.deck.pop();
-    room.community.push(c);
-    room.newlyDealtIds.push(c.id);
-    addLog(room, `河牌: ${RANK_LABELS[c.rank] + SUIT_SYM[c.suit]}`);
-  } else if (room.stage === 'river') {
-    room.boards = [room.community];
-    resolveShowdown(room);
-    return;
-  }
-
-  room.currentTurn = nextEligibleIdx(room, room.dealerIdx, p => !p.folded && !p.allIn);
-  room.statusMsg = `轮到 ${room.players[room.currentTurn].name} 行动`;
-  room.lastEvent = { id: Date.now() + Math.random(), type: 'deal' };
-  broadcastRoom(room);
-}
-
-function finalizeVotesIfReady(room) {
-  if (room.stage !== 'choose_runs') return;
-  const voters = room.players.filter(p => !p.folded);
-  if (voters.length === 0) return;
-  const votedCount = voters.filter(p => room.votes.has(p.id)).length;
-
-  if (votedCount < voters.length) {
-    room.statusMsg = `全押跑码投票中（${votedCount}/${voters.length}），平票时由当前牌力最大者决定`;
-    broadcastRoom(room);
-    return;
-  }
-
-  const tally = { 1: 0, 2: 0, 3: 0 };
-  const voteDetails = [];
-  for (const p of voters) {
-    const c = room.votes.get(p.id);
-    tally[c]++;
-    voteDetails.push(`${p.name}:${c}轮`);
-  }
-  addLog(room, `跑码投票：${voteDetails.join('，')}`);
-
-  const maxCount = Math.max(tally[1], tally[2], tally[3]);
-  const tied = [1, 2, 3].filter(x => tally[x] === maxCount);
-  let finalRuns = tied[0];
-  let reason = `得票最多 (${maxCount}票)`;
-
-  if (tied.length > 1) {
-    let strongest = voters[0];
-    let bestScore = -1;
-    for (const p of voters) {
-      const sc = getCurrentHandScore(room, p);
-      if (sc > bestScore) { bestScore = sc; strongest = p; }
-    }
-    finalRuns = room.votes.get(strongest.id);
-    reason = `平票，当前牌力最大者【${strongest.name}】决定`;
-  }
-
-  addLog(room, `最终跑码 ${finalRuns} 轮（${reason}）`, true);
-  executeRunouts(room, finalRuns);
-}
-
-function castVote(room, playerId, runs) {
-  if (room.stage !== 'choose_runs') return;
-  const r = Number(runs);
-  if (![1, 2, 3].includes(r)) return;
-  const voters = room.players.filter(p => !p.folded);
-  if (!voters.some(p => p.id === playerId)) return;
-
-  room.votes.set(playerId, r);
-  finalizeVotesIfReady(room);
-}
-
-function evaluateSingleBoard(room, board, boardPot, inHand) {
-  let bestScore = -1;
-  let winners = [];
-  const evals = new Map();
-  for (const p of inHand) {
-    const ev = evaluateBestHand([...p.cards, ...board]);
-    evals.set(p.id, ev);
-    if (ev.score > bestScore) { bestScore = ev.score; winners = [p.id]; }
-    else if (ev.score === bestScore) winners.push(p.id);
-  }
-  const eachWin = Math.floor(boardPot / winners.length);
-  let odd = boardPot - eachWin * winners.length;
-  const ordered = [...winners].sort((a, b) => {
-    const iA = room.players.findIndex(p => p.id === a);
-    const iB = room.players.findIndex(p => p.id === b);
-    const dA = (iA - room.dealerIdx - 1 + room.players.length) % room.players.length;
-    const dB = (iB - room.dealerIdx - 1 + room.players.length) % room.players.length;
-    return dA - dB;
-  });
-  const payouts = new Map();
-  for (const wId of ordered) {
-    const extra = odd > 0 ? 1 : 0;
-    if (odd > 0) odd--;
-    payouts.set(wId, eachWin + extra);
-  }
-  return { ordered, evals, payouts };
-}
-
-function executeRunouts(room, numRuns) {
-  room.boards = [];
-  room.boardWinners = [];
-  room.revealedBoardsCount = 0;
-  const needed = 5 - room.community.length;
-  for (let r = 0; r < numRuns; r++) {
-    const b = [...room.community];
-    for (let k = 0; k < needed; k++) b.push(room.deck.pop());
-    room.boards.push(b);
-  }
-
-  if (numRuns === 1) {
-    room.revealedBoardsCount = 1;
-    room.newlyDealtIds = room.boards[0].slice(room.community.length).map(c => c.id);
-    resolveShowdown(room);
-    return;
-  }
-
-  room.stage = 'running_out';
-  room.currentTurn = -1;
-  const inHand = room.players.filter(p => !p.folded);
-  const basePotShare = Math.floor(room.pot / numRuns);
-  let potRem = room.pot - basePotShare * numRuns;
-  const boardPots = room.boards.map(() => {
-    const bp = basePotShare + (potRem > 0 ? 1 : 0);
-    if (potRem > 0) potRem--;
-    return bp;
-  });
-
-  function revealNext(idx) {
-    room.revealedBoardsCount = idx + 1;
-    const board = room.boards[idx];
-    room.newlyDealtIds = board.slice(room.community.length).map(c => c.id);
-    const { ordered, evals, payouts } = evaluateSingleBoard(room, board, boardPots[idx], inHand);
-    const winTxt = ordered.map(id => {
-      const wp = room.players.find(p => p.id === id);
-      return `${wp.name} (${describeHand(evals.get(id))}) +${payouts.get(id)}`;
-    }).join(' / ');
-    room.boardWinners[idx] = `🏆 ${winTxt}`;
-    room.statusMsg = `正在开第 ${idx + 1}/${numRuns} 轮：${winTxt}`;
-    room.lastEvent = { id: Date.now() + Math.random(), type: 'deal' };
-    broadcastRoom(room);
-
-    if (idx + 1 < numRuns) {
-      room.runoutTimer = setTimeout(() => revealNext(idx + 1), 2100);
-    } else {
-      room.runoutTimer = setTimeout(() => resolveShowdown(room), 1100);
+      guard('join'+ip+r.id,24);
+      check(!p,'此识别码已被占用。若是本人，请点「找回座位」');
+      p=add(r,b.name,b.pin);
     }
   }
-  revealNext(0);
+  r.seen=Date.now();update(r);
+  reply(res,{...view(r,p),token:p.token});
 }
-
-function resolveShowdown(room) {
-  room.stage = 'showdown';
-  room.currentTurn = -1;
-  const inHand = room.players.filter(p => !p.folded);
-  const boards = room.boards.length ? room.boards : [room.community];
-  const numBoards = boards.length;
-  room.revealedBoardsCount = numBoards;
-
-  const basePotShare = Math.floor(room.pot / numBoards);
-  let potRemainder = room.pot - basePotShare * numBoards;
-
-  const winSet = new Set();
-  const winCards = new Set();
-  const summaryParts = [];
-  const winTotals = new Map();
-
-  boards.forEach((board, bIdx) => {
-    const boardPot = basePotShare + (potRemainder > 0 ? 1 : 0);
-    if (potRemainder > 0) potRemainder--;
-
-    const { ordered, evals, payouts } = evaluateSingleBoard(room, board, boardPot, inHand);
-    for (const [wId, amt] of payouts.entries()) {
-      winTotals.set(wId, (winTotals.get(wId) || 0) + amt);
-      winSet.add(wId);
-      for (const c of evals.get(wId).cards) winCards.add(c.id);
+function api(b,ip,res) {
+  if(['join','create','recover'].includes(b.action)) return enter(b,ip,res);
+  const r=rooms.get(b.room);
+  check(r,'房间已解散或已过期',410);
+  const p=live(r).find(p=>p.token===b.token);
+  check(p,'座位已失效，请重新入座或找回座位',401);
+  r.seen=p.last=Date.now();
+  if(!p.online){p.online=true;update(r);}
+  if(b.action==='sync') {
+    if(b.ver===r.ver && r.waiters.size<32) return poll(r,p,b.token,res);
+    return reply(res,view(r,p));
+  }
+  if(['start','kick','close'].includes(b.action)) check(p.id===1,'仅房主可操作');
+  switch(b.action) {
+    case 'close':
+      check(!busy(r),'请等待本局结束');
+      closeRoom(r);return reply(res,{closed:true});
+    case 'kick':kick(r,live(r).find(q=>q.id===b.id));break;
+    case 'away':
+      p.away=!!b.value;log(r,p.name+(p.away?' 暂离':' 回到牌桌'));break;
+    case 'start':
+      check(b.epoch===r.epoch,'状态已更新');start(r);break;
+    case 'vote':
+      check(r.stage==='vote'&&active(r).includes(p)&&!p.vote&&[1,2,3].includes(b.n)&&b.epoch===r.epoch,'当前无法投票');
+      p.vote=b.n;decide(r);break;
+    case 'move':
+      check(b.epoch===r.epoch,'已更新牌局，请重新操作');
+      act(r,p,b.move,b.n);break;
+    default:check(false);
+  }
+  update(r);reply(res,view(r,p));
+}
+const files={'/':['index.html','text/html'],'/index.html':['index.html','text/html'],
+  '/app.js':['app.js','text/javascript'],'/style.css':['style.css','text/css'],
+  '/night.svg':['night.svg','image/svg+xml'],'/aces.svg':['aces.svg','image/svg+xml'],'/mark.svg':['mark.svg','image/svg+xml']};
+const server=http.createServer(async(req,res)=>{
+  try {
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    const url=new URL(req.url,'http://local').pathname;
+    if(req.method==='GET'||req.method==='HEAD') {
+      if(url==='/health') return reply(res,{ok:true});
+      check(Object.hasOwn(files,url),'页面不存在',404);
+      const [file,mime]=files[url];
+      const data=fs.readFileSync(path.join(__dirname,'public',file));
+      res.writeHead(200,{'Content-Type':mime+'; charset=utf-8','Cache-Control':'no-cache'});res.end(data);return;
     }
-
-    const winTxt = ordered.map(id => {
-      const wp = room.players.find(p => p.id === id);
-      return `${wp.name} (${describeHand(evals.get(id))}) +${payouts.get(id)}`;
-    }).join(' / ');
-    room.boardWinners[bIdx] = `🏆 ${winTxt}`;
-    const prefix = numBoards > 1 ? `第${bIdx + 1}轮(${boardPot})` : `底池(${boardPot})`;
-    summaryParts.push(`${prefix}: ${winTxt}`);
-    addLog(room, `摊牌 ${prefix}: ${winTxt}`, true);
-  });
-
-  settleHandLedger(room, winTotals);
-  for (const [wId, totalWon] of winTotals.entries()) {
-    const wp = room.players.find(p => p.id === wId);
-    const net = Number((totalWon - wp.totalContributed).toFixed(2));
-    wp.lastAction = `赢 ${totalWon} (${net >= 0 ? '+' : ''}${net})`;
-  }
-
-  room.winnerIds = [...winSet];
-  room.winningCardIds = [...winCards];
-  room.statusMsg = `结算：${summaryParts.join(' ｜ ')}`;
-  room.lastEvent = { id: Date.now() + Math.random(), type: 'win' };
-  broadcastRoom(room);
-}
-
-function kickPlayer(room, targetId) {
-  const idx = room.players.findIndex(p => p.id === targetId);
-  if (idx === -1 || targetId === room.hostId) return;
-
-  const target = room.players[idx];
-  clearTimeout(target.disconnectTimer);
-  const wasTurn = idx === room.currentTurn;
-
-  if (target.ws && target.ws.readyState === 1) {
-    target.ws.send(JSON.stringify({ type: 'kicked', message: '你已被房主移出房间' }));
-    target.ws.close();
-  }
-
-  room.players.splice(idx, 1);
-  room.votes.delete(targetId);
-
-  if (room.players.length === 0) return;
-
-  if (idx < room.dealerIdx) room.dealerIdx--;
-  if (room.dealerIdx >= room.players.length) room.dealerIdx = 0;
-
-  if (idx < room.currentTurn) {
-    room.currentTurn--;
-  } else if (wasTurn) {
-    room.currentTurn = (idx - 1 + room.players.length) % room.players.length;
-  }
-
-  addLog(room, `${target.name} 已被房主移出房间`, true);
-
-  if (['preflop', 'flop', 'turn', 'river'].includes(room.stage)) {
-    const inHand = room.players.filter(p => !p.folded);
-    if (inHand.length <= 1 || wasTurn) {
-      advanceAfterAction(room);
-      return;
-    }
-  } else if (room.stage === 'choose_runs') {
-    finalizeVotesIfReady(room);
-    return;
-  }
-
-  broadcastRoom(room);
-}
-
-function disbandRoom(room) {
-  clearTimeout(room.runoutTimer);
-  for (const p of room.players) {
-    clearTimeout(p.disconnectTimer);
-    if (p.ws && p.ws.readyState === 1) {
-      p.ws.send(JSON.stringify({ type: 'room_disbanded', message: '房主已解散房间，所有识别码已失效' }));
-      p.ws.close();
-    }
-  }
-  rooms.delete(room.code);
-}
-
-// ================== State Serialization ==================
-function buildClientState(room, viewerId) {
-  const showAll = (room.stage === 'showdown' || room.stage === 'running_out') &&
-    room.players.filter(p => !p.folded).length > 1;
-  const viewer = room.players.find(p => p.id === viewerId);
-  let myBestHand = '';
-  if (viewer && viewer.cards.length === 2 && !viewer.folded) {
-    const board = room.boards.length ? room.boards[0] : room.community;
-    const ev = evaluateBestHand([...viewer.cards, ...board]);
-    myBestHand = board.length >= 3 ? describeHand(ev) : ev.name;
-  }
-
-  const voters = room.players.filter(p => !p.folded);
-  return {
-    type: 'state_update',
-    roomCode: room.code,
-    hostId: room.hostId,
-    myId: viewerId,
-    stage: room.stage,
-    handNumber: room.handNumber,
-    dealerIdx: room.dealerIdx,
-    currentTurn: room.currentTurn,
-    currentBet: room.currentBet,
-    allInActive: room.allInActive,
-    pot: room.pot,
-    community: room.community,
-    boards: room.boards,
-    boardWinners: room.boardWinners,
-    revealedBoardsCount: room.revealedBoardsCount,
-    newlyDealtIds: room.newlyDealtIds,
-    winningCardIds: room.winningCardIds,
-    winnerIds: room.winnerIds,
-    statusMsg: room.statusMsg,
-    myBestHand,
-    myVoted: room.votes.has(viewerId),
-    voteProgress: `${voters.filter(p => room.votes.has(p.id)).length}/${voters.length}`,
-    hasHalvedBill: room.hasHalvedBill,
-    logs: room.logs.slice(0, 50),
-    lastEvent: room.lastEvent,
-    players: room.players.map(p => ({
-      id: p.id,
-      name: p.name,
-      chips: p.chips,
-      bet: p.bet,
-      folded: p.folded,
-      allIn: p.allIn,
-      sittingOut: p.sittingOut,
-      connected: p.connected,
-      lastAction: p.lastAction,
-      cards: (p.id === viewerId || (showAll && !p.folded)) ? p.cards : p.cards.map(() => null)
-    }))
-  };
-}
-
-function broadcastRoom(room) {
-  for (const p of room.players) {
-    if (p.ws && p.ws.readyState === 1) {
-      p.ws.send(JSON.stringify(buildClientState(room, p.id)));
-    }
-  }
-}
-
-// ================== HTTP + WebSocket ==================
-const server = http.createServer((req, res) => {
-  const urlPath = req.url.split('?')[0];
-  if (urlPath === '/' || urlPath === '/index.html') {
-    const filePath = path.join(__dirname, 'public', 'index.html');
-    fs.readFile(filePath, (err, data) => {
-      if (err) { res.writeHead(500); res.end('Internal Error'); return; }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(data);
-    });
-  } else {
-    res.writeHead(404);
-    res.end('Not Found');
+    check(url==='/api'&&req.method==='POST'&&req.headers['content-type']?.split(';')[0]==='application/json','无效请求');
+    let buf='';
+    req.setEncoding('utf8');
+    for await(const chunk of req) {buf+=chunk;check(buf.length<=4096,'请求过长',413);}
+    let body;
+    try {body=JSON.parse(buf);}catch{check(false);}
+    check(body&&typeof body==='object');
+    const ip=req.headers['x-forwarded-for']?.split(',').at(-1).trim()||req.socket.remoteAddress;
+    api(body,ip,res);
+  } catch(e) {
+    if(!e.status) console.error(e);
+    reply(res,{error:e.status?e.message:'服务异常，请重试'},e.status||500);
   }
 });
-
-const wss = new WebSocketServer({ server });
-
-// WebSocket heartbeat to keep mobile & cloud proxy connections alive
-const heartbeatInterval = setInterval(() => {
-  wss.clients.forEach(ws => {
-    if (ws.isAlive === false) return ws.terminate();
-    ws.isAlive = false;
-    ws.ping();
-  });
-}, 20000);
-
-wss.on('close', () => clearInterval(heartbeatInterval));
-
-wss.on('connection', ws => {
-  ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
-
-  let boundRoom = null;
-  let boundPlayer = null;
-
-  ws.on('message', raw => {
-    let msg;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
-
-    if (msg.type === 'ping') {
-      ws.send(JSON.stringify({ type: 'pong' }));
-      return;
-    }
-
-    if (msg.type === 'create_room') {
-      if (String(msg.adminPassword || '') !== ADMIN_PASSWORD) {
-        ws.send(JSON.stringify({ type: 'error', message: '管理员密码错误，无法创建房间' }));
-        return;
-      }
-      const pin = String(msg.pin || '').trim();
-      if (!/^\d{4}$/.test(pin)) {
-        ws.send(JSON.stringify({ type: 'error', message: '请输入 4 位数字识别码' }));
-        return;
-      }
-      const name = String(msg.name || '房主').trim().slice(0, 14) || '房主';
-      const room = createRoom();
-      const player = {
-        id: crypto.randomUUID(),
-        pin,
-        name,
-        chips: 0,
-        chipsBackup: 0,
-        cards: [],
-        bet: 0,
-        totalContributed: 0,
-        folded: false,
-        allIn: false,
-        sittingOut: false,
-        actedThisRound: false,
-        connected: true,
-        disconnectTimer: null,
-        lastAction: '',
-        ws
-      };
-      room.players.push(player);
-      room.hostId = player.id;
-      boundRoom = room;
-      boundPlayer = player;
-      ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: player.id, pin: player.pin }));
-      broadcastRoom(room);
-    }
-
-    else if (msg.type === 'join_room') {
-      const code = String(msg.roomCode || '').trim().toUpperCase();
-      const room = rooms.get(code);
-      if (!room) {
-        ws.send(JSON.stringify({ type: 'error', message: `未找到房间 ${code}（或房间已解散）` }));
-        return;
-      }
-
-      const pin = String(msg.pin || '').trim();
-      if (!/^\d{4}$/.test(pin)) {
-        ws.send(JSON.stringify({ type: 'error', message: '请输入 4 位数字识别码' }));
-        return;
-      }
-
-      const name = String(msg.name || '').trim().slice(0, 14);
-
-      // Rejoin by 4-digit PIN inside this room
-      const existing = room.players.find(p => p.pin === pin);
-      if (existing) {
-        clearTimeout(existing.disconnectTimer);
-        if (existing.ws && existing.ws !== ws && existing.ws.readyState === 1) {
-          existing.ws.close();
-        }
-        existing.ws = ws;
-        existing.connected = true;
-        if (name) existing.name = name;
-        boundRoom = room;
-        boundPlayer = existing;
-        addLog(room, `${existing.name} 使用识别码重新回到房间`);
-        ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: existing.id, pin: existing.pin }));
-        broadcastRoom(room);
-        return;
-      }
-
-      if (room.players.length >= 8) {
-        ws.send(JSON.stringify({ type: 'error', message: '房间已满（最多 8 人）' }));
-        return;
-      }
-
-      const finalName = name || `玩家${room.players.length + 1}`;
-      const inGame = !['lobby', 'showdown'].includes(room.stage);
-      const player = {
-        id: crypto.randomUUID(),
-        pin,
-        name: finalName,
-        chips: 0,
-        chipsBackup: 0,
-        cards: [],
-        bet: 0,
-        totalContributed: 0,
-        folded: inGame,
-        allIn: false,
-        sittingOut: inGame,
-        actedThisRound: false,
-        connected: true,
-        disconnectTimer: null,
-        lastAction: inGame ? '等待下局' : '',
-        ws
-      };
-      room.players.push(player);
-      boundRoom = room;
-      boundPlayer = player;
-      addLog(room, `${player.name} 加入了房间`);
-      ws.send(JSON.stringify({ type: 'joined', roomCode: room.code, playerId: player.id, pin: player.pin }));
-      broadcastRoom(room);
-    }
-
-    else if (msg.type === 'start_game' || msg.type === 'next_hand') {
-      if (!boundRoom || !boundPlayer) return;
-      if (boundRoom.hostId !== boundPlayer.id) {
-        ws.send(JSON.stringify({ type: 'error', message: '仅房主可以开始下一局' }));
-        return;
-      }
-      startNewHand(boundRoom);
-    }
-
-    else if (msg.type === 'action') {
-      if (!boundRoom || !boundPlayer) return;
-      applyAction(boundRoom, boundPlayer.id, msg.action, msg.betVal);
-    }
-
-    else if (msg.type === 'vote_runs') {
-      if (!boundRoom || !boundPlayer) return;
-      castVote(boundRoom, boundPlayer.id, msg.runs);
-    }
-
-    else if (msg.type === 'kick_player') {
-      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
-      kickPlayer(boundRoom, msg.targetId);
-    }
-
-    else if (msg.type === 'settle_half') {
-      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
-      if (boundRoom.hasHalvedBill) return;
-      for (const p of boundRoom.players) {
-        p.chipsBackup = p.chips;
-        p.chips = Number((p.chips / 2).toFixed(2));
-      }
-      boundRoom.hasHalvedBill = true;
-      addLog(boundRoom, '房主执行了「账单除以 2」', true);
-      broadcastRoom(boundRoom);
-    }
-
-    else if (msg.type === 'restore_bill') {
-      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
-      if (!boundRoom.hasHalvedBill) return;
-      for (const p of boundRoom.players) {
-        if (typeof p.chipsBackup === 'number') p.chips = p.chipsBackup;
-      }
-      boundRoom.hasHalvedBill = false;
-      addLog(boundRoom, '房主恢复了原账单', true);
-      broadcastRoom(boundRoom);
-    }
-
-    else if (msg.type === 'reset_all_zero') {
-      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
-      clearTimeout(boundRoom.runoutTimer);
-      for (const p of boundRoom.players) {
-        p.chips = 0;
-        p.chipsBackup = 0;
-      }
-      boundRoom.hasHalvedBill = false;
-      boundRoom.handNumber = 0;
-      boundRoom.logs = [];
-      addLog(boundRoom, '房主已清零重新开局', true);
-      startNewHand(boundRoom);
-    }
-
-    else if (msg.type === 'disband_room') {
-      if (!boundRoom || !boundPlayer || boundRoom.hostId !== boundPlayer.id) return;
-      disbandRoom(boundRoom);
-    }
-  });
-
-  ws.on('close', () => {
-    if (!boundRoom || !boundPlayer) return;
-    if (boundPlayer.ws !== ws) return; // Already replaced by a newer reconnected socket
-    if (!boundRoom.players.some(p => p.id === boundPlayer.id)) return;
-    boundPlayer.connected = false;
-    boundPlayer.ws = null;
-    addLog(boundRoom, `${boundPlayer.name} 暂时断线（可通过识别码重连）`);
-
-    // 30s grace period before auto-folding if it's their turn
-    const idx = boundRoom.players.findIndex(p => p.id === boundPlayer.id);
-    if (!['lobby', 'showdown', 'choose_runs', 'running_out'].includes(boundRoom.stage) && idx === boundRoom.currentTurn) {
-      boundPlayer.disconnectTimer = setTimeout(() => {
-        if (boundPlayer && !boundPlayer.connected && boundRoom.players.some(p => p.id === boundPlayer.id)) {
-          applyAction(boundRoom, boundPlayer.id, 'fold');
-        }
-      }, 30000);
-    }
-    broadcastRoom(boundRoom);
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`Tianshen Texas Hold'em server running on port ${PORT}`);
-});
+if(require.main===module && process.argv[2]!=='--test') {
+  setInterval(()=>{const now=Date.now();for(const r of rooms.values())tick(r,now);},25).unref();
+  setInterval(()=>{for(const [k,v] of limits) if(v.until<Date.now()) limits.delete(k);},60000).unref();
+  server.listen(Number(process.env.PORT||3000),'0.0.0.0',()=>console.log('天神のPoker · http://localhost:'+server.address().port));
+}
+module.exports={server,rooms,act,start,add,view,newRoom,decide,settle,kick,tick,best};
