@@ -8,7 +8,7 @@ const rooms = new Map(), limits = new Map();
 const secret = () => randomBytes(24).toString('hex');
 const labels = ['翻牌前','翻牌','转牌','河牌'];
 const kinds = ['高牌','一对','两对','三条','顺子','同花','葫芦','四条','同花顺','皇家同花顺'];
-// Integer units enable exact splits among up to eight winners on up to three boards.
+// Keep exact shares when multiple players tie on the same board.
 const UNIT = 5040;
 const points = n => n / UNIT;
 function check(ok, msg='无效操作', status=400) {
@@ -116,12 +116,17 @@ function result(r,board) {
 function is27(cards) {
   return cards.length===2 && suit(cards[0])!==suit(cards[1]) && cards.map(rank).sort().join('')==='27';
 }
+// Give each extra point to a different board, starting with the first.
+function boardShare(pool,count,index) {
+  return Math.floor(pool/count)+(index<pool%count?1:0);
+}
 function settle(r) {
   if(r.stage==='done') return;
-  const players=dealt(r), earned=new Set();
+  const players=dealt(r), earned=new Set(), pool=pot(r);
   for(const p of players) p.delta=-p.paid*UNIT;
-  for(const row of r.runs) {
-    const amount=pot(r)*UNIT/r.runs.length/row.ids.length;
+  for(const [index,row] of r.runs.entries()) {
+    row.share=boardShare(pool,r.runs.length,index);
+    const amount=row.share*UNIT/row.ids.length;
     for(const p of players) if(row.ids.includes(p.id)) {
       p.delta+=amount;
       if(is27(p.cards)) earned.add(p);
@@ -202,8 +207,9 @@ function reveal(r) {
   const board=[...r.board];
   while(board.length<5) dealStreet(r.deck,board);
   const row=result(r,board);
+  row.share=boardShare(pot(r),r.total,r.runs.length);
   r.runs.push(row);
-  log(r,'第 '+r.runs.length+' 次 · '+row.names.join('、')+' · '+row.kind);
+  log(r,'第 '+r.runs.length+' 次 · '+row.names.join('、')+' · '+row.kind+' · '+row.share+' 分');
   r.deadline=Date.now()+(r.runs.length===r.total?1100:2100);
 }
 function kick(r,p) {

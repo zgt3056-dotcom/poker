@@ -145,6 +145,7 @@ function card(c,flip=false) {
 const cards=(arr,flip=10,n=arr.length)=>`<div class="cards">${Array.from({length:n},(_,i)=>card(arr[i],i>=flip)).join('')}</div>`;
 const positions=[[0],[0,4],[0,3,5],[0,2,4,6],[0,2,3,5,6],[0,1,3,4,5,7],[0,1,2,3,5,6,7],[0,1,2,3,4,5,6,7]];
 const actionStyles={'下注':'bet','加注':'raise','弃牌':'fold','过牌':'check','跟注':'call','下满':'all'};
+const selfHint='电脑右键或手机长按自己的昵称，可暂离或返回';
 function actionStyle(label) {
   const key=actionStyles[label.slice(0,2)];
   return key?'badge move-'+key:'';
@@ -158,7 +159,7 @@ function seat(p,pos,prev) {
   const win=s.stage==='done'&&s.runs.some(row=>row.ids.includes(p.id));
   return `<article class="seat pos${pos} ${mine?'mine':''} ${turn?'active':''} ${p.fold?'folded':''} ${win?'winning':''}">
     <div class="hole">${cards(hand,prev?.hand!==s.hand?0:10)}</div>
-    <button class="identity" data-player="${p.id}" title="${esc(p.name)}">
+    <button class="identity" data-player="${p.id}" title="${esc(p.name)}${mine?' · '+selfHint:''}" ${mine?'aria-haspopup="dialog"':''}>
     <span class="avatar" style="--h:${[0,262,173,345,210,32,287,150,12][p.id%8]}">${esc([...p.name][0])}</span>
     <span class="who"><strong>${p.id===1?'♛ ':''}${esc(p.name)}</strong>${score(p.score)}</span>
     ${s.button===p.id?'<i class="dealer">D</i>':''}</button>
@@ -169,7 +170,7 @@ function seat(p,pos,prev) {
 }
 function runRows(prev) {
   return s.runs.map((row,i)=>`<div class="runrow">${cards(row.board,prev&&prev.hand===s.hand&&prev.runs.length<=i?s.board.length:10)}
-    <div><strong>${esc(row.names.join('、'))}</strong><small>${row.kind}</small></div></div>`).join('');
+    <div><strong>${esc(row.names.join('、'))}</strong><small>${row.kind} · ${row.share}分</small></div></div>`).join('');
 }
 function render(prev) {
   const self=me(),stage=s.stage,idle=stage==='idle',done=stage==='done',myTurn=s.turn===s.you;
@@ -199,7 +200,7 @@ function render(prev) {
   }
   let line='',actions='';
   if(idle||done) {
-    line=done?(s.bonus?.length?'杂色 27 奖励 · '+esc(s.bonus.join('、'))+'　':'')+'本局 '+score(self.delta):'长按自己的昵称可暂离';
+    line=done?(s.bonus?.length?'杂色 27 奖励 · '+esc(s.bonus.join('、'))+'　':'')+'本局 '+score(self.delta):selfHint;
     if(self.away)actions+=button('away','回到牌桌','',0);
     if(host())actions+=button('start',s.ready<2?'等待其他玩家':idle?'开始游戏':'下一局','primary','',s.ready<2);
     else if(!self.away)actions+='<span>等待房主开局</span>';
@@ -239,12 +240,13 @@ function rules() {
   <h3>02　下注与下满</h3>
   <p>数字表示本轮累计下注额。普通下注每轮最多 6，四轮最多 24，另计前注。加注只需高于本轮最高下注额，例如对手下 2，你可加注至 3、4、5 或 6。翻牌前、翻牌、转牌可分别下满至 24、18、12，河牌无下满。此前轮次没投满的额度不顺延。</p>
   <h3>03　跑码与奖励</h3>
-  <p>下满被跟注后，仍在局中的玩家投票跑 1–3 次，45 秒未投按 1 次。票数相同按平票选项支持者当前牌力裁决，同牌力从庄家左侧起优先。每次平分底池份额，平手均分。</p>
+  <p>下满被跟注后，仍在局中的玩家投票跑 1–3 次，45 秒未投按 1 次。票数相同按平票选项支持者当前牌力裁决，同牌力从庄家左侧起优先。</p>
+  <p>多轮跑码按整数分池。余 1 分给第一轮，余 2 分给前两轮各 1 分。例如 50 分跑三次，依次分配 17、17、16 分。同轮平手的赢家均分该轮积分。</p>
   <p>杂色 2、7 赢得底池份额（含平手或其他人全弃），同局每位其他发牌玩家各付 2 分，多次跑赢只奖励一次。</p>
   <h3>04　牌型由大到小</h3>
   <p>皇家同花顺 › 同花顺 › 四条 › 葫芦 › 同花 › 顺子 › 三条 › 两对 › 一对 › 高牌。七选五，花色不分大小。</p>
   <h3>05　暂离与重连</h3>
-  <p>长按自己的昵称设置暂离或返回，本局照常进行。连续失联 75 秒后轮到你时自动过牌或弃牌。可凭原房号和识别码找回座位，请勿分享识别码。房主可长按或右键其他玩家昵称移出。</p>`);
+  <p>${selfHint}。已发牌的本局照常进行。连续失联 75 秒后轮到你时自动过牌或弃牌。可凭原房号和识别码找回座位，请勿分享识别码。房主可长按或右键其他玩家昵称移出。</p>`);
 }
 function bill() {
   const rows=[...s.players,...s.archive].sort((a,b)=>b.score-a.score);
@@ -258,33 +260,38 @@ function historyView() {
   show('history','牌局记录',`<p>${s.stage==='done'?'最近 20 局':'当前动态'}</p>
     ${s.stage!=='done'?s.logs.map(m=>`<div class="log">${esc(m)}</div>`).join(''):''}
     ${s.history.map((h,i)=>`<details ${i===0?'open':''}><summary>第 ${h.hand} 局　底池 ${h.pot}</summary>
-    ${h.runs.map(r=>`<div class="rec">${cards(r.board)}<p>${esc(r.names.join('、'))} · ${r.kind}</p></div>`).join('')}
+    ${h.runs.map((r,i)=>`<div class="rec">${cards(r.board)}<p>${h.runs.length>1?'第 '+(i+1)+' 轮 · '+r.share+' 分 · ':''}${esc(r.names.join('、'))} · ${r.kind}</p></div>`).join('')}
     <div class="ledger">${h.rows.map(row=>`<div>${esc(row.name)}${score(row.delta)}</div>`).join('')}</div>
     ${h.logs.map(m=>`<div class="log">${esc(m)}</div>`).join('')}</details>`).join('')}`);
 }
 function playerMenu(el) {
   const p=s?.players.find(p=>p.id===Number(el.dataset.player));
   if(!p)return;
-  if(p.id===s.you)show('self',p.name,`<p>${p.away?'返回后从下一局开始参与。':'暂离期间保留座位和账单，下局起暂停发牌。已发牌的本局仍需正常行动。'}</p>${button('away',p.away?'回到牌桌':'确认暂离','primary wide',p.away?0:1)}`);
+  if(p.id===s.you)show('self',p.name+' · 我的座位',`<p>${p.away?'返回后从下一局开始参与。':'暂离期间保留座位和账单，下局起暂停发牌。已发牌的本局仍需正常行动。'}</p>${button('away',p.away?'回到牌桌':'暂离','primary wide',p.away?0:1)}`);
   else if(host())show('kick','移出 '+p.name+'？',`<p>立即释放座位并保留历史账单。正在进行的普通手牌按弃牌处理，已下满的手牌保留结算资格。</p>${button('kick','确认移出','danger wide',p.id)}`);
 }
 let press,startPoint;
 document.addEventListener('pointerdown',e=>{
+  if(e.button!==0)return;
   const el=e.target.closest('[data-player]');if(!el)return;
   startPoint=[e.clientX,e.clientY];
   clearTimeout(press);press=setTimeout(()=>playerMenu(el),570);
 });
 document.addEventListener('pointermove',e=>{if(startPoint&&Math.hypot(e.clientX-startPoint[0],e.clientY-startPoint[1])>12)clearTimeout(press);});
 for(const name of ['pointerup','pointercancel'])document.addEventListener(name,()=>clearTimeout(press));
-document.addEventListener('contextmenu',e=>{
-  const el=e.target.closest('[data-player]');if(!el)return;
-  e.preventDefault();clearTimeout(press);playerMenu(el);
-});
+$('seats').addEventListener('contextmenu',e=>{
+  const el=e.target.closest('.identity[data-player]');
+  if(!el||!s)return;
+  e.preventDefault();
+  clearTimeout(press);
+  startPoint=null;
+  if(!dialog)playerMenu(el);
+},{capture:true});
 document.addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b||b.disabled)return;
   if(b.hasAttribute('data-player')) {
     if(!e.detail)playerMenu(b);
-    else if(!dialog)toast(+b.dataset.player===s.you?'长按昵称可暂离或返回':host()?'长按或右键昵称可移出玩家':b.title);
+    else if(!dialog)toast(+b.dataset.player===s.you?selfHint:host()?'长按或右键昵称可移出玩家':b.title);
     return;
   }
   const a=b.dataset.do,n=Number(b.dataset.val);
