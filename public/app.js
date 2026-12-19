@@ -144,6 +144,11 @@ function card(c,flip=false) {
 }
 const cards=(arr,flip=10,n=arr.length)=>`<div class="cards">${Array.from({length:n},(_,i)=>card(arr[i],i>=flip)).join('')}</div>`;
 const positions=[[0],[0,4],[0,3,5],[0,2,4,6],[0,2,3,5,6],[0,1,3,4,5,7],[0,1,2,3,5,6,7],[0,1,2,3,4,5,6,7]];
+const actionStyles={'下注':'bet','加注':'raise','弃牌':'fold','过牌':'check','跟注':'call','下满':'all'};
+function actionStyle(label) {
+  const key=actionStyles[label.slice(0,2)];
+  return key?'badge move-'+key:'';
+}
 function seat(p,pos,prev) {
   const mine=p.id===s.you,turn=s.turn===p.id;
   const label=!p.online?'离线':!p.playing?(p.away?'暂离':busy()?'等下局':'已入座'):
@@ -157,7 +162,8 @@ function seat(p,pos,prev) {
     <span class="avatar" style="--h:${[0,262,173,345,210,32,287,150,12][p.id%8]}">${esc([...p.name][0])}</span>
     <span class="who"><strong>${p.id===1?'♛ ':''}${esc(p.name)}</strong>${score(p.score)}</span>
     ${s.button===p.id?'<i class="dealer">D</i>':''}</button>
-    <div class="tag ${p.move==='过牌'?'checked':''}">${label}${p.away&&p.playing?' · 暂离':''}</div>
+    <div class="tag"><span class="${actionStyle(label)}">${label}</span></div>
+    ${p.away&&p.playing?'<span class="awayFlag">暂离</span>':''}
     ${s.stage==='play'&&p.bet&&!p.fold?`<span class="stake">◉ ${p.bet}</span>`:''}
   </article>`;
 }
@@ -182,11 +188,13 @@ function render(prev) {
     const el=document.querySelector('[data-player="'+s.event.id+'"]');
     if(el){
       const a=el.getBoundingClientRect(),b=$('arena').getBoundingClientRect();
-      const fx=document.createElement('div');fx.className='fx';
+      const fx=document.createElement('div');fx.className='fx '+actionStyle(s.event.msg);
       fx.style.left=a.left+a.width/2-b.left+'px';fx.style.top=a.top-b.top+'px';
-      fx.innerHTML=s.event.cost?'<i></i>'+s.event.cost:esc(s.event.msg);
+      fx.innerHTML=(s.event.cost?'<i></i>':'')+esc(s.event.msg);
       $('effects').append(fx);
-      fx.animate([{opacity:1},{left:'50%',top:s.event.cost?'47%':fx.style.top,opacity:0,transform:'translate(-50%,-180%)'}],{duration:s.event.cost?650:1150}).onfinish=()=>fx.remove();
+      fx.animate([{opacity:1,offset:0},{opacity:1,offset:.55},
+        {left:s.event.cost?'50%':fx.style.left,top:s.event.cost?'47%':fx.style.top,opacity:0,transform:'translate(-50%,-140%)'}
+      ],{duration:s.event.cost?850:1300}).onfinish=()=>fx.remove();
     }
   }
   let line='',actions='';
@@ -203,10 +211,10 @@ function render(prev) {
     line=esc(s.decision)+' · 跑 '+s.total+' 次';actions='<span>正在逐轮开牌</span>';
   }else{
     const due=s.max-self.bet;
-    line=myTurn?(due?'需跟注 '+due:'可过牌')+' · 本轮已投 '+self.bet+'　'+(s.max?'加到':'下注'):
+    line=myTurn?(due?'需跟注 '+due:'可过牌')+' · 本轮已投 '+self.bet+(s.max<6?(s.max?'　加注至':'　下注'):''):
       '等待 '+esc(s.players.find(p=>p.id===s.turn)?.name||'')+' 行动';
     if(self.playing&&!self.fold) {
-      actions=`<div class="numbers">${[1,2,3,4,5,6].map(n=>button('raise',n,'',n,!myTurn||n<s.max+s.min)).join('')}</div>
+      actions=`<div class="numbers">${[1,2,3,4,5,6].map(n=>button('raise',n,s.max?'move-raise':'move-bet',n,!myTurn||n<=s.max)).join('')}</div>
         <div class="moves">${button('fold','弃牌','danger','',!myTurn)}${button(due?'call':'check',due?'跟注 '+due:'过牌','primary','',!myTurn)}
         ${s.street<3?button('all','下满 '+s.cap,'purple','',!myTurn||s.max===s.cap):''}</div>`;
     }else actions=button('history','牌局记录')+button('away',self.away?'回到牌桌':'下局暂离','',self.away?0:1);
@@ -229,7 +237,7 @@ function rules() {
   <h3>01　开局与行动</h3>
   <p>2–8 人，初始账单为 0。每局每人前注 1，无盲注。庄位顺移，庄家左侧先行动，单挑翻牌前由庄家先行动。每局结束统一记账，可为负数。</p>
   <h3>02　下注与下满</h3>
-  <p>数字表示本轮累计下注额。普通下注每轮最多 6，四轮最多 24，另计前注。加注至少达到上一次加注的幅度。翻牌前、翻牌、转牌可分别下满至 24、18、12，河牌无下满。此前轮次没投满的额度不顺延。</p>
+  <p>数字表示本轮累计下注额。普通下注每轮最多 6，四轮最多 24，另计前注。加注只需高于本轮最高下注额，例如对手下 2，你可加注至 3、4、5 或 6。翻牌前、翻牌、转牌可分别下满至 24、18、12，河牌无下满。此前轮次没投满的额度不顺延。</p>
   <h3>03　跑码与奖励</h3>
   <p>下满被跟注后，仍在局中的玩家投票跑 1–3 次，45 秒未投按 1 次。票数相同按平票选项支持者当前牌力裁决，同牌力从庄家左侧起优先。每次平分底池份额，平手均分。</p>
   <p>杂色 2、7 赢得底池份额（含平手或其他人全弃），同局每位其他发牌玩家各付 2 分，多次跑赢只奖励一次。</p>

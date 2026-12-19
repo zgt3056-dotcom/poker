@@ -110,17 +110,30 @@ body:not(.atTable) .tableOnly,.atTable footer{display:none}
 .hole{height:calc(var(--c)*1.4 - 3px)}
 .hole .card:first-child{transform:rotate(-6deg)}
 .hole .card:last-child{transform:rotate(6deg)}
-.tag{font-size:13px;font-weight:600;color:#f2deff;height:21px;text-shadow:0 1px 4px #090414}
-.checked{color:#90eccd}
+.tag{display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:#f2deff;height:26px;text-shadow:0 1px 4px #090414}
+.move-bet{--tone:#2870df;--rim:#98ceff}
+.move-raise{--tone:#ffac46;--rim:#ffe0a8;--fg:#421e04}
+.move-fold{--tone:#c82b49;--rim:#ff97ac}
+.move-check{--tone:#08794f;--rim:#83f1bb}
+.move-call{--tone:#166979;--rim:#87e6ef}
+.move-all{--tone:#8137b9;--rim:#e1a0ff}
+.badge,.numbers button:enabled,.moves button:enabled:not(.purple){
+  background:var(--tone);border:1px solid var(--rim);color:var(--fg,#fff);
+  text-shadow:none;font-weight:750;box-shadow:0 2px 6px #0e092c66
+}
+.tag .badge{border-radius:20px;line-height:20px;padding:0 11px;white-space:nowrap;min-width:62px}
+.awayFlag{position:absolute;right:-3px;top:calc(var(--c)*1.4 - 13px);padding:1px 5px;background:#514761;color:white;border-radius:6px;font-size:10px;pointer-events:none}
 .stake{position:absolute;left:100%;top:45%;font-size:13px;color:var(--gold);padding:1px 5px;white-space:nowrap;border-radius:12px;background:#251635}
 .pos5 .stake,.pos6 .stake,.pos7 .stake{right:100%;left:auto}
 .active .identity,.winning .identity{border-color:#ffe59e;box-shadow:0 0 0 2px #edb166aa,0 0 23px #ffb74477}
 .active .tag,.winning .tag{color:#ffe2a0}
 .folded .identity{opacity:.6}
-.folded .tag{color:#ffb4bc}
 .mine{--c:clamp(40px,5.8vh,61px);width:150px}
 .mine .identity{border-color:#cfb5fa}
-.fx{position:absolute;transform:translate(-50%,-50%);z-index:3;pointer-events:none;font-weight:bold;white-space:nowrap}
+.fx{position:absolute;transform:translate(-50%,-50%);z-index:3;pointer-events:none;font-weight:bold;white-space:nowrap;padding:4px 9px}
+.moves [data-do=fold]{--tone:#b52545;--rim:#ff889e}
+.moves [data-do=check]{--tone:#08794f;--rim:#83f1bb}
+.moves [data-do=call]{--tone:#166979;--rim:#87e6ef}
 #dock{width:min(630px,100%);margin:0 auto;min-height:148px;display:grid;align-content:center;gap:10px}
 .prompt{text-align:center;font-size:14px;color:#cec2e4}
 .turn{color:var(--gold)}
@@ -181,9 +194,11 @@ footer{padding:17px 0;gap:12px;font-size:11px}
 .avatar{display:none}
 .identity{min-height:41px;padding:3px 4px;border-radius:10px}
 .who{text-align:center;font-size:12px}.who b{font-size:13px}
-.tag,.stake{font-size:11px}
-.stake,.pos5 .stake,.pos6 .stake,.pos7 .stake{top:auto;bottom:1px;left:50%;right:auto;transform:translateX(-50%);line-height:15px}
-.seat:has(.stake) .tag{position:absolute;bottom:-13px;left:0;right:0}
+.tag{font-size:12px;height:24px}
+.tag .badge{line-height:18px;padding:0 6px;min-width:48px}
+.stake,.pos5 .stake,.pos6 .stake,.pos7 .stake{top:auto;bottom:calc(100% - 9px);left:50%;right:auto;transform:translateX(-50%);line-height:15px;font-size:11px}
+.fx{font-size:12px;padding:3px 5px;gap:3px}
+.fx i{width:13px;height:13px}
 #center.multi{--c:min(5vw,27px);gap:3px}
 .runrow{gap:5px}
 .runrow>div+div{width:17vw;font-size:11px}

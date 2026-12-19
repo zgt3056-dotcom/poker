@@ -98,7 +98,7 @@ function start(r) {
   check(seated.length>=2,'至少需要 2 位在线且未暂离的玩家');
   const dealer=nextAfter(seated,r.button);
   Object.assign(r,{button:dealer.id,hand:r.hand+1,deck:shuffled(),stage:'play',street:0,board:[],
-    runs:[],total:0,logs:[],max:0,min:1,deadline:0,bonus:[],event:null,decision:'',epoch:r.epoch+1});
+    runs:[],total:0,logs:[],max:0,deadline:0,bonus:[],event:null,decision:'',epoch:r.epoch+1});
   for(const p of r.players) Object.assign(p,{cards:[],fold:false,bet:0,paid:seated.includes(p)?1:0,move:'',pending:seated.includes(p),vote:0,delta:0});
   const cut=seated.indexOf(dealer)+1, order=seated.slice(cut).concat(seated.slice(0,cut));
   for(let i=0;i<2;i++) for(const p of order) p.cards.push(r.deck.pop());
@@ -158,7 +158,7 @@ function advance(r,after) {
   if(r.street===3) {
     r.runs=[result(r,r.board)];settle(r);return;
   }
-  r.street++;r.max=0;r.min=1;
+  r.street++;r.max=0;
   for(const p of dealt(r)) {
     p.bet=0;
     if(!p.fold) {p.pending=true;p.move='';}
@@ -175,10 +175,10 @@ function act(r,p,move,n) {
   else if(move==='call') {cost=r.max-p.bet;check(cost>0,'无需跟注');p.move='跟注 '+cost;}
   else {
     if(move==='all') {check(r.street<3,'河牌不能下满');n=cap(r);}
-    else check(move==='raise' && Number.isInteger(n) && n>=1 && n<=6 && n>=r.max+r.min,'无效下注额');
-    check(n>r.max,'不能重复下注');
-    cost=n-p.bet;p.move=move==='all'?'下满 '+n:(r.max?'加到 ':'下注 ')+n;
-    r.min=n-r.max;r.max=n;
+    else check(move==='raise' && Number.isInteger(n) && n>=1 && n<=6,'普通下注只能选择 1–6');
+    check(n>r.max,'加注目标须高于本轮最高下注额');
+    cost=n-p.bet;p.move=move==='all'?'下满 '+n:(r.max?'加注至 ':'下注 ')+n;
+    r.max=n;
     for(const q of active(r)) q.pending=true;
   }
   p.bet+=cost;p.paid+=cost;p.pending=false;
@@ -226,7 +226,7 @@ function view(r,me) {
   const show=r.stage==='run'||(r.stage==='done'&&r.runs[0]?.kind!=='其余弃牌');
   return {room:r.id,ver:r.ver,epoch:r.epoch,you:me.id,host:1,button:r.button,hand:r.hand,
     stage:r.stage,street:r.street,label:labels[r.street],turn:r.turn,board:r.board,
-    pot:r.stage==='done'?r.history[0].pot:pot(r),max:r.max||0,min:r.min||1,cap:cap(r),
+    pot:r.stage==='done'?r.history[0].pot:pot(r),max:r.max||0,min:1,cap:cap(r),
     logs:r.logs.slice(0,8),event:r.event,history:r.history,archive:r.archive,
     remaining:Math.max(0,r.deadline-Date.now()),total:r.total,decision:r.decision,runs:r.runs,
     bonus:r.bonus,ready:eligible(r).length,
